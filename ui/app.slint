@@ -1,0 +1,3241 @@
+// Quest Drop — native Slint UI (v0.3.1)
+// Copyright (c) 2026 RaggedyBlueBox — MIT
+// No HTML, no CSS, no WebView. All styling is native Slint
+// properties: dark navy background, white text, bright pink accent,
+// small uppercase grey labels, large bold headings, rounded cards.
+// Original design only — no Rockstar / GTA assets, logos, or artwork.
+//
+// Fonts: Inter is bundled in the app (ui/Inter.ttf, SIL OFL 1.1)
+// and imported below, so headings and body text render the same
+// on every device instead of relying on the device default font.
+// Icons and hearts are drawn Slint shapes (paths, rectangles,
+// circles) — never unicode glyphs or emoji, which rendered as
+// empty tofu boxes on the test device in v0.2.0.
+//
+// Layout (v0.3.0, full-screen map + bottom sheet, Apple Maps
+// style): the creator IS the map — it fills the whole screen the
+// moment the screen opens, you can pan/zoom it and tap anywhere to
+// drop a pin, and the pin stays. The creator form lives in a bottom
+// sheet that pops out from the bottom over the map: collapsed it is
+// a handle + a one-line summary, expanded it is the full form
+// (names, quest, presets, type, reward, search, sent quests, SHARE
+// QUEST, credit). On wide screens (>=840px) the sheet is a side
+// panel on the right instead. The toast floats at the top of the
+// screen, never over the credit. The Activity is not recreated on
+// fold/unfold, so the draft survives.
+// Pairing codes are Quest Drop's own DROP-AAAA-AAAA-AAAA format,
+// not the website's — this app is its own thing, not
+// cross-compatible with the website it was inspired by.
+
+import { ScrollView } from "std-widgets.slint";
+import "./Inter.ttf";
+
+global Theme {
+    out property <color> bg: #0b0f1a;
+    out property <color> surface: #141a2e;
+    out property <color> surface-2: #1a2238;
+    out property <color> field: #1a2238;
+    out property <color> border: #2a3550;
+    out property <color> text: #ffffff;
+    out property <color> muted: #8b93a7;
+    out property <color> pink: #ff2e7e;
+    out property <color> pink-soft: #ff5c9d;
+    out property <color> pink-deep: #d61e68;
+    out property <color> teal: #2ee6c8;
+    // v0.3.0: soft pink, not beige — the map background behind the
+    // vibrant pink-toned tiles.
+    out property <color> map-bg: #f7d9e6;
+}
+
+struct SentQuest {
+    title: string,
+    meta: string,
+    // v0.3.1: the quest description, shown on the sent-quest card.
+    // Before this it was saved but never displayed, so the user
+    // could not tell whether a quest had a description at all.
+    details: string,
+    id: string,
+    done: bool,
+    hearts: int,
+}
+
+// v0.3.6: one map tile in the tile model — the graded tile
+// image plus its top-left corner in map-rectangle coordinates.
+// Tiles are drawn SQUARE at map-tile-px (see the repeaters in
+// the creator map), so every column is the same zoom, the same
+// size, the same source — the 0.3.5 seam's root cause was the
+// old nine-property render into non-square cells with
+// image-fit: cover.
+struct MapTile {
+    image: image,
+    x: length,
+    y: length,
+}
+
+// A heart drawn as a Slint path — no unicode, no emoji, so it
+// renders on every device. Viewbox 18x18, scaled to heart-size.
+component HeartIcon inherits Rectangle {
+    in property <color> heart-color: Theme.pink;
+    in property <length> heart-size: 18px;
+    width: heart-size;
+    height: heart-size;
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 18;
+        viewbox-height: 18;
+        fill: root.heart-color;
+        MoveTo { x: 9; y: 17; }
+        CubicTo { control-1-x: 1; control-1-y: 10; control-2-x: 0; control-2-y: 4; x: 4.5; y: 3; }
+        CubicTo { control-1-x: 6; control-1-y: 0; control-2-x: 8; control-2-y: 1; x: 9; y: 4; }
+        CubicTo { control-1-x: 10; control-1-y: 1; control-2-x: 12; control-2-y: 0; x: 13.5; y: 3; }
+        CubicTo { control-1-x: 18; control-1-y: 4; control-2-x: 17; control-2-y: 10; x: 9; y: 17; }
+        Close { }
+    }
+}
+
+// Type icons, drawn natively. kind: 0 Errands, 1 Fitness, 2 Driving,
+// 3 Shopping, 4 Food, 5 Dates, 6 Gifts, 7 Home. No unicode glyphs.
+// v0.3.23 redesign: each type has its OWN colour (see
+// root.type-colors) AND its own distinct drawn shape. Yaro, on
+// his real phone: "the icons for rewards and tasks are very
+// confusing, they're all just mostly pink and monotone and
+// weird, kind of bleak." Before this every type was the same
+// pink-soft glyph — a "$" bill for Errands, a meaningless
+// triangle for Fitness, a plain plate for Food, a diamond for
+// Gifts. Now: a checklist for Errands, a dumbbell for Fitness,
+// a cloche for Food, a gift box for Gifts — each in its own
+// colour, so Food reads as Food and Driving as Driving by the
+// icon alone, without reading the label.
+component TypeIcon inherits Rectangle {
+    in property <int> kind: 0;
+    in property <color> icon-color: #ffffff;
+    in property <length> icon-size: 22px;
+    width: icon-size;
+    height: icon-size;
+    // 0 Errands: a checklist — board with two check marks.
+    if root.kind == 0: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            x: 3px;
+            y: 2px;
+            width: 16px;
+            height: 18px;
+            border-radius: 3px;
+            background: root.icon-color;
+        }
+        // Two check marks, cut out of the board in bg colour.
+        Path {
+            x: 5px;
+            y: 6px;
+            width: 8px;
+            height: 6px;
+            viewbox-width: 8;
+            viewbox-height: 6;
+            fill: Theme.bg;
+            MoveTo { x: 0; y: 3; }
+            LineTo { x: 2.5; y: 5.5; }
+            LineTo { x: 8; y: 0; }
+            LineTo { x: 8; y: 2; }
+            LineTo { x: 2.5; y: 6; }
+            LineTo { x: 0; y: 4.5; }
+            Close { }
+        }
+        Path {
+            x: 5px;
+            y: 13px;
+            width: 8px;
+            height: 6px;
+            viewbox-width: 8;
+            viewbox-height: 6;
+            fill: Theme.bg;
+            MoveTo { x: 0; y: 3; }
+            LineTo { x: 2.5; y: 5.5; }
+            LineTo { x: 8; y: 0; }
+            LineTo { x: 8; y: 2; }
+            LineTo { x: 2.5; y: 6; }
+            LineTo { x: 0; y: 4.5; }
+            Close { }
+        }
+    }
+    // 1 Fitness: a dumbbell — two end bars and a handle.
+    if root.kind == 1: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            x: 1px;
+            y: 5px;
+            width: 4px;
+            height: 12px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 17px;
+            y: 5px;
+            width: 4px;
+            height: 12px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 5px;
+            y: 9px;
+            width: 12px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+    }
+    // 2 Driving: a car (body, cabin, two wheels).
+    if root.kind == 2: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            x: 1px;
+            y: 9px;
+            width: 20px;
+            height: 8px;
+            border-radius: 3px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 6px;
+            y: 3px;
+            width: 10px;
+            height: 7px;
+            border-radius: 3px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 4px;
+            y: 16px;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.bg;
+        }
+        Rectangle {
+            x: 14px;
+            y: 16px;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.bg;
+        }
+    }
+    // 3 Shopping: a bag with a handle.
+    if root.kind == 3: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            x: 4px;
+            y: 8px;
+            width: 14px;
+            height: 12px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 7px;
+            y: 2px;
+            width: 8px;
+            height: 7px;
+            border-radius: 4px;
+            border-width: 2px;
+            border-color: root.icon-color;
+        }
+    }
+    // 4 Food: a serving cloche — dome, knob, and base line.
+    if root.kind == 4: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Path {
+            x: 2px;
+            y: 4px;
+            width: 18px;
+            height: 12px;
+            viewbox-width: 18;
+            viewbox-height: 12;
+            fill: root.icon-color;
+            MoveTo { x: 0; y: 12; }
+            CubicTo { control-1-x: 0; control-1-y: 4; control-2-x: 5; control-2-y: 0; x: 9; y: 0; }
+            CubicTo { control-1-x: 13; control-1-y: 0; control-2-x: 18; control-2-y: 4; x: 18; y: 12; }
+            Close { }
+        }
+        Rectangle {
+            x: 9px;
+            y: 1px;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 1px;
+            y: 16px;
+            width: 20px;
+            height: 3px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+    }
+    // 5 Dates: a heart (brand pink — dates ARE hearts).
+    if root.kind == 5: HeartIcon {
+        x: 1px;
+        y: 1px;
+        heart-size: 20px;
+        heart-color: root.icon-color;
+    }
+    // 6 Gifts: a gift box — box, lid, ribbon, and bow.
+    if root.kind == 6: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            x: 4px;
+            y: 9px;
+            width: 14px;
+            height: 11px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 3px;
+            y: 6px;
+            width: 16px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 10px;
+            y: 6px;
+            width: 2px;
+            height: 14px;
+            background: Theme.bg;
+        }
+        Rectangle {
+            x: 6px;
+            y: 2px;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+        Rectangle {
+            x: 12px;
+            y: 2px;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.icon-color;
+        }
+    }
+    // 7 Home: a house silhouette.
+    if root.kind == 7: Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 22;
+        viewbox-height: 22;
+        fill: root.icon-color;
+        MoveTo { x: 1; y: 12; }
+        LineTo { x: 11; y: 2; }
+        LineTo { x: 21; y: 12; }
+        LineTo { x: 18; y: 12; }
+        LineTo { x: 18; y: 20; }
+        LineTo { x: 4; y: 20; }
+        LineTo { x: 4; y: 12; }
+        Close { }
+    }
+}
+
+// Original gift mark, drawn natively from rectangles — no emoji,
+// no copied art. A pink rounded square with a white ribbon cross
+// and a bow on top. Used for the map pin and the start-screen hero.
+component GiftMark inherits Rectangle {
+    in property <length> box-size: 52px;
+    width: box-size;
+    height: box-size;
+    border-radius: box-size * 0.27;
+    background: Theme.pink;
+    // vertical ribbon
+    Rectangle {
+        x: parent.width / 2 - parent.width * 0.07;
+        y: 0px;
+        width: parent.width * 0.14;
+        height: parent.height;
+        background: #ffffff;
+    }
+    // horizontal ribbon
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.34;
+        width: parent.width;
+        height: parent.height * 0.14;
+        background: #ffffff;
+    }
+    // bow: two loops + knot, sitting on the horizontal ribbon
+    Rectangle {
+        x: parent.width * 0.22;
+        y: parent.height * 0.10;
+        width: parent.width * 0.22;
+        height: parent.height * 0.22;
+        border-radius: parent.width * 0.11;
+        background: #ffffff;
+    }
+    Rectangle {
+        x: parent.width * 0.56;
+        y: parent.height * 0.10;
+        width: parent.width * 0.22;
+        height: parent.height * 0.22;
+        border-radius: parent.width * 0.11;
+        background: #ffffff;
+    }
+    Rectangle {
+        x: parent.width / 2 - parent.width * 0.07;
+        y: parent.height * 0.20;
+        width: parent.width * 0.14;
+        height: parent.height * 0.14;
+        border-radius: parent.width * 0.07;
+        background: #ffffff;
+    }
+}
+
+// A big pink / ghost button, drawn natively.
+component QButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: true;
+    in property <bool> enabled: true;
+    callback clicked();
+    // v0.3.7: fires on pointer DOWN, not on release. The 0.3.6
+    // Ramus test needed THREE taps on OPEN ROOM: the first tap
+    // moves focus off the code field, the keyboard hides, the
+    // window grows, and the ScrollView re-layouts — so the
+    // button has moved by the time the finger lifts, and
+    // `clicked` (press + release inside the area) never fires.
+    // Firing on press removes the release-position dependency
+    // entirely. Buttons that bind `clicked` are unaffected
+    // (an unbound callback is a no-op); only the rejoin
+    // buttons bind `pressed`, and they bind ONLY it, never
+    // `clicked`, so one tap opens exactly once.
+    callback pressed();
+    height: 52px;
+    border-radius: 14px;
+    background: root.primary ? (ta.pressed ? Theme.pink-deep : @linear-gradient(135deg, Theme.pink, Theme.pink-soft)) : (ta.pressed ? #1d2537 : Theme.surface);
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.border;
+    opacity: root.enabled ? 1.0 : 0.45;
+    // v0.3.2: explicit geometry — the TouchArea must cover the
+    // whole button. In 0.3.1 the first COMING BACK tap did
+    // nothing (needed a second tap); the hit area was left to
+    // Slint's default sizing, so this makes it unambiguous.
+    ta := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        // v0.3.7: fire `pressed` on pointer down (see the
+        // callback comment above) — before any keyboard-hide
+        // layout shift can move the button out from under the
+        // release. The TouchArea is disabled when the button
+        // is, so a disabled button still never fires.
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.pressed(); } }
+    }
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: 16px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A small fixed-width button for inline rows (search, copy, delete,
+// done). Explicit width so its label never touches the edges.
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <length> btn-width: 96px;
+    in property <bool> primary: false;
+    callback clicked();
+    // v0.3.11: fires on pointer DOWN, like QButton.pressed
+    // (v0.3.7). The 0.3.10 Ramus test found Done (4 taps) and
+    // Leave room (2 taps) doing NOTHING — both bound `clicked`
+    // (press + release inside the area) inside the sheet
+    // ScrollView, while presets (also `clicked`) worked, so
+    // the release was landing outside the button after the
+    // 0.3.10 sheet changes moved things between press and
+    // release. Firing on press removes the release-position
+    // dependency entirely, the same fix that made OPEN ROOM
+    // first-tap in 0.3.7. Trade-off, noted: a scroll-drag that
+    // STARTS on one of these buttons fires it at once — the
+    // actions are all undoable (Done has Undo, Delete can be
+    // re-shared, Copy link is harmless), and the buttons are
+    // small targets a scroll rarely starts on.
+    callback pressed();
+    width: btn-width;
+    height: 36px;
+    border-radius: 18px;
+    background: root.primary ? (ta.pressed ? Theme.pink-deep : Theme.pink) : (ta.pressed ? #1d2537 : Theme.surface);
+    border-width: 1px;
+    border-color: root.primary ? Theme.pink : Theme.border;
+    // v0.3.2: explicit hit area (see QButton).
+    ta := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+        // v0.3.11: fire `pressed` on pointer down (see the
+        // callback comment above) — before any layout shift
+        // can move the button out from under the release.
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.pressed(); } }
+    }
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// v0.3.8: SmallButton is gone with the top bar — it existed
+// only for the + / - zoom buttons, and nothing else used it.
+
+// A selectable pill (preset / type / reward). v0.2.1 fix: every
+// pill has an explicit width, generous padding, and a TouchArea
+// that fills the whole pill, so the label can never overflow the
+// touch target (Bugs 1 and 7 in v0.2.0). icon-kind -1 means a
+// text-only pill; hearts > 0 means a reward pill (drawn hearts).
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <length> pill-width: 120px;
+    in property <int> icon-kind: -1;
+    // v0.3.23: the icon's own colour (the type's colour from
+    // root.type-colors, passed at the use site) — before this
+    // every type icon was Theme.pink-soft, the monotone Yaro
+    // called bleak. Selected pills still show a white icon.
+    in property <color> icon-color: Theme.pink-soft;
+    in property <int> hearts: 0;
+    callback clicked();
+    width: pill-width;
+    height: 48px;
+    border-radius: 24px;
+    background: root.selected ? Theme.pink : Theme.surface;
+    border-width: 1px;
+    border-color: root.selected ? Theme.pink : Theme.border;
+    // v0.3.2: explicit hit area (see QButton).
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+    // Absolute positioning, not a layout: the desktop render of
+    // v0.2.1 showed a HorizontalLayout here stacking the icon
+    // above the label and clipping the label at the pill edge,
+    // so the icon, label and hearts are placed explicitly and
+    // vertically centred instead.
+    if root.icon-kind >= 0: TypeIcon {
+        x: 16px;
+        y: (parent.height - 20px) / 2;
+        kind: root.icon-kind;
+        icon-color: root.selected ? #ffffff : root.icon-color;
+        icon-size: 20px;
+    }
+    if root.hearts == 0: Text {
+        x: root.icon-kind >= 0 ? 44px : 16px;
+        y: 0px;
+        width: parent.width - (root.icon-kind >= 0 ? 44px : 16px) - 16px;
+        height: parent.height;
+        text: root.label;
+        color: Theme.text;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: clip;
+    }
+    // v0.3.23: reward hearts read as a SCALE, not one flat
+    // pink — 1 heart is light pink, 2 are brand pink, 3 are
+    // deep rose. Same tier colours on the sent-quest cards.
+    if root.hearts >= 1: HeartIcon {
+        x: (parent.width - (root.hearts * 16px + (root.hearts - 1) * 6px)) / 2;
+        y: (parent.height - 16px) / 2;
+        heart-size: 16px;
+        heart-color: root.selected ? #ffffff : (root.hearts == 1 ? #ff8fb8 : root.hearts == 2 ? Theme.pink : #c2185b);
+    }
+    if root.hearts >= 2: HeartIcon {
+        x: (parent.width - (root.hearts * 16px + (root.hearts - 1) * 6px)) / 2 + 22px;
+        y: (parent.height - 16px) / 2;
+        heart-size: 16px;
+        heart-color: root.selected ? #ffffff : (root.hearts == 1 ? #ff8fb8 : root.hearts == 2 ? Theme.pink : #c2185b);
+    }
+    if root.hearts >= 3: HeartIcon {
+        x: (parent.width - (root.hearts * 16px + (root.hearts - 1) * 6px)) / 2 + 44px;
+        y: (parent.height - 16px) / 2;
+        heart-size: 16px;
+        heart-color: root.selected ? #ffffff : (root.hearts == 1 ? #ff8fb8 : root.hearts == 2 ? Theme.pink : #c2185b);
+    }
+}
+
+// A labelled text field, drawn natively.
+component Field inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> value;
+    in property <bool> read-only: false;
+    // v0.3.6: true when this is the field a share failure is
+    // about — its border goes pink so the missing field is
+    // visible at a glance, not just named in the error line.
+    in property <bool> missing: false;
+    // v0.3.18: true when the field should show a pink focus
+    // ring while its TextInput has focus. Only the top search
+    // bar enables it: it is the on-device diagnostic for the
+    // Android search regression (0.3.13 / 0.3.16 / 0.3.17 —
+    // the field never gains focus on the device, centre or
+    // top edge, while desktop types fine and 0.3.14 passed on
+    // the same Ramus setup). Trial logcat cannot see app logs,
+    // so the Ramus round reads focus state off the SCREEN: a
+    // pink 2px border after a tap means Slint focus landed on
+    // the TextInput; a normal border with the placeholder
+    // still showing means it never did. It is also plain good
+    // UX — the bar reads as focused, Apple Maps style.
+    in property <bool> focus-ring: false;
+    // v0.3.18: true when tapping the field should select all
+    // its text, so typing replaces instead of inserting at
+    // the cursor. Only the rejoin code/link fields enable it:
+    // the 0.3.17 Ramus round typed a DROP- code into a field
+    // that still held a rejected website-style code, and the
+    // tap had put the cursor mid-text, so the new code was
+    // INSERTED at position 16 instead of replacing the old
+    // one. Select-all on focus makes a
+    // second attempt replace the old code even if the clear
+    // on entering/leaving COMING BACK ever misses. A second
+    // tap (field already focused) does NOT re-select — the
+    // handler only fires on focus gain — so editing one
+    // character still works: tap once to select all, tap
+    // again to place the cursor.
+    in property <bool> select-all-on-focus: false;
+    // v0.3.10: corner radius, so the top search bar can be a
+    // Field itself (26px pill) instead of a Field inside a
+    // wrapper Rectangle — see the top search bar below.
+    in property <length> corner-radius: 12px;
+    // v0.3.14: the 0.3.13 fallback focus TouchArea is DELETED.
+    // Ramus 0.3.13 (session 204dcdfc, Dec 10, 2026): the top
+    // search took NO input at all after it was added — centre
+    // taps included, which worked in 0.3.8-0.3.12. A TouchArea
+    // inside a Field is not inert on Android: its filter
+    // returns ForwardAndInterceptGrab, so it can claim the
+    // gesture the TextInput's own Released handler needs (the
+    // one Android IME path, ensure_focus_and_ime in Slint
+    // 1.19.1 items/text.rs). No TouchArea may live inside a
+    // Field any more, and no overlay may sit over the bar —
+    // the bar IS the Field, the TextInput spans the whole pill,
+    // and every tap on it must reach the TextInput directly.
+    // The focus proof is the focus-changed callback below,
+    // logged by Rust as [focus] — see bridge.rs.
+    callback edited();
+    // v0.3.14: fires on every focus gain AND loss of this
+    // field's TextInput, so Rust can log exactly which item
+    // holds Slint focus after a tap (the Ramus proof for the
+    // search handoff: [focus] search has-focus=true must
+    // appear after tapping the bar, before any typing).
+    callback focus-changed(bool);
+    // v0.3.7: fires when Enter / Done is pressed on the
+    // keyboard while this field has focus. The rejoin screen
+    // binds it so the keyboard's own action key opens the room
+    // — a path that never depends on a button tap landing after
+    // the keyboard hides (see QButton.pressed).
+    callback accepted();
+    // v0.3.11: there is deliberately NO programmatic
+    // focus helper driven by a COVERING hit area. The 0.3.9
+    // covering hit area and the 0.3.10 catch strip above the
+    // bar both focused the field through ti.focus() — and on
+    // Android that never opens the keyboard: Slint 1.19 runs
+    // ensure_focus_and_ime only on the TextInput's OWN
+    // Released event, so a tap that lands anywhere but on the
+    // TextInput itself is dead by construction.
+    // v0.3.22: the 0.3.20 programmatic-focus property (set by
+    // Rust on a timer when the pill opened the sheet) is gone
+    // with the sheet search field — the top pill IS the field
+    // now, so no programmatic focus path is needed at all: the
+    // tap lands on the TextInput directly.
+    // v0.3.1: fired when the field GAINS FOCUS so the enclosing
+    // sheet can scroll the field into view above the keyboard.
+    // The sheet ScrollView does not do this on its own — in
+    // 0.3.0 lower fields sat behind the keyboard and a tap
+    // landed in the wrong field.
+    callback focus-scroll();
+    height: 52px;
+    border-radius: root.corner-radius;
+    background: Theme.field;
+    // v0.3.18: the focus ring (see the focus-ring property
+    // above) — a 2px pink border while focused, 1px otherwise.
+    border-width: (root.focus-ring && ti.has-focus) ? 2px : 1px;
+    border-color: root.missing ? Theme.pink : (root.focus-ring && ti.has-focus ? Theme.pink : Theme.border);
+    // v0.3.2: clip the field, so nothing it draws can spill over
+    // its border. The native Android text-cursor handle is a
+    // Java PopupWindow outside Slint, so no Slint clip could ever
+    // hide it — it is DISABLED entirely by the vendored Slint
+    // backend patch (vendor/i-slint-backend-android-activity,
+    // show_cursor_handles forced false), so it can never float
+    // at stale coordinates again. selection-background-color
+    // below now only tints the in-field selection highlight;
+    // Slint still draws its own caret inside the field.
+    clip: true;
+    // Base TextInput has no placeholder property in Slint 1.19,
+    // so the hint is a plain overlay. v0.2.2 fix (user-verified
+    // on his real phone): the hint is drawn UNDER the TextInput
+    // in the tree (it comes first, so typed text paints over
+    // it), and it hides on focus as well as when the field has
+    // text — in 0.2.1 the hint sat on top and stayed visible
+    // while typing, so typed text drew over it.
+    Text {
+        x: 14px;
+        y: 0px;
+        width: parent.width - 28px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: 16px;
+        vertical-alignment: center;
+        visible: root.value == "" && !ti.has-focus;
+    }
+    ti := TextInput {
+        x: 14px;
+        y: 0px;
+        width: parent.width - 28px;
+        height: parent.height;
+        text <=> root.value;
+        color: Theme.text;
+        font-size: 16px;
+        vertical-alignment: center;
+        read-only: root.read-only;
+        // v0.3.2: the native Android cursor handle is DISABLED
+        // by the vendored backend patch (see the Field comment
+        // above) — it can no longer stray over the UI. The
+        // selection colour below only tints the in-field
+        // selection highlight now.
+        selection-background-color: Theme.pink;
+        selection-foreground-color: #ffffff;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+        // v0.3.10: scroll on FOCUS GAIN, never on cursor
+        // movement. `cursor position changed` (the 0.3.3-0.3.9
+        // trigger) fires on every keystroke, and NOT on
+        // focus gain when the field is empty — tapping an
+        // empty field puts the cursor at 0, where it already
+        // was, so no event fires. The FIRST keystroke then
+        // moved the cursor, fired the scroll, and the sheet
+        // jumped WHILE TYPING — the 0.3.9 Ramus regression:
+        // typing in YOUR NAME scrolled the sheet, PARTNER'S
+        // NAME moved up, and the next tap at its old
+        // coordinates landed in YOUR NAME instead ("Test
+        // Senders Test Partner"). `changed has-focus` fires
+        // exactly once, at the tap that focuses the field,
+        // before any typing — the user sees the new layout
+        // before their next tap, and keystrokes can never
+        // move the sheet again. The last-focus-field guard
+        // stays as a belt-and-braces (a focus gain for the
+        // same field twice in a row still scrolls once).
+        // A preset tap filling QUEST still never scrolls:
+        // it sets text programmatically without focusing.
+        // v0.3.14: report every focus gain AND loss to Rust
+        // (focus-changed) so the [focus] log proves which item
+        // holds Slint focus after a tap on the search bar.
+        // v0.3.18: select-all on focus gain when the field
+        // asks for it (rejoin code/link only) — see the
+        // select-all-on-focus property above.
+        changed has-focus => {
+            root.focus-changed(ti.has-focus);
+            if (ti.has-focus) {
+                if (root.select-all-on-focus) { ti.select-all(); }
+                root.focus-scroll();
+            }
+        }
+    }
+}
+
+// A PROPER text field for a long share link / pairing code
+// (v0.3.23). Yaro, on his real phone: the link was "baked
+// into the field weirdly" — rendered as static text in a
+// Field, so it could not be scrolled through ("you can't even
+// scroll through the link to see the rest of it, it's stuck,
+// frozen"), selected, or copied from the field itself. The
+// old Field clipped the text to the field width, so only the
+// beginning ever showed.
+// This is a real read-only TextInput inside a horizontal
+// ScrollView, wide enough for the WHOLE string (text-width,
+// ~9.5px/char, set from Rust): drag sideways to scroll
+// through the entire link, tap to place the caret, long-press
+// to select — the way a real text field behaves. The Copy
+// buttons next to it copy the full string to the real
+// clipboard (see bridge.rs on_copy_link / on_copy_code).
+// A PROPER text field for a share link / pairing code —
+// selectable, copyable from the field itself (v0.3.23).
+// DESKTOP-CHECK FINDING (Dec 11, 2026): the first version
+// put the link in a single-line TextInput inside a
+// horizontal ScrollView, but the ScrollView NEVER scrolls —
+// a drag on the TextInput only selects text (the TextInput
+// eats the drag), End / Ctrl+A never scroll the view either,
+// so the user still only ever sees the BEGINNING of the link:
+// exactly the "stuck like frozen" Yaro reported. A
+// horizontal scroll the user cannot drive is no fix at all.
+// So the link WRAPS over lines instead (one of the shapes
+// the task allows): the whole link is reachable, no sideways
+// scroll gesture needed. The pairing code is short enough
+// for one line and keeps the single-line form.
+// DESKTOP-CHECK FINDING 2 (Dec 11, 2026): the wrapped field
+// was first CAPPED at 5 lines (~148px) because a room with
+// several quests makes a 700+ char link, ~18 lines, and an
+// uncapped field is a ~500px wall of base64. The cap was
+// REVERTED: a capped field can never show the end of the
+// link on desktop — the ScrollView around the TextInput
+// NEVER scrolls (proven three ways: horizontal drag only
+// selects text, End / Ctrl+End never moves the view, and
+// Ctrl+A selects all but still shows only the first lines),
+// so a capped field is the same "frozen" Yaro reported.
+// The field is UNCAPPED: the whole link is visible at once,
+// no scroll gesture needed at all, and the Copy link / Copy
+// code buttons sit below it in the sheet scroll. A tall
+// field is honest; a capped one that cannot reach the end
+// is a regression.
+component LinkField inherits Rectangle {
+    in property <string> text;
+    in property <length> text-width: 200px;
+    // true = wrap the text over lines (share link); false =
+    // one line (pairing code, short enough to fit).
+    in property <bool> wrap-text: false;
+    // Lines the wrapped text needs (Rust: ceil(chars / 42),
+    // generous). Only used when wrap-text is true.
+    in property <int> text-lines: 1;
+    height: root.wrap-text ? (root.text-lines * 26px + 18px) : 52px;
+    border-radius: 12px;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    ScrollView {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        // No vertical scrolling — the content is exactly one
+        // line tall. The horizontal bar is as-needed.
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        link-input := TextInput {
+            x: 14px;
+            y: 0px;
+            // Wrapped: fill the field and break anywhere
+            // (the base64 payload has no spaces, so word-wrap
+            // would never break it). Single-line: the Rust
+            // width estimate, scrollable sideways.
+            width: root.wrap-text ? parent.width - 28px : root.text-width;
+            // Wrapped: the TextInput is the full field height
+            // (all lines) — the field is uncapped (see the
+            // component comment), so there is nothing to
+            // scroll: the whole link is visible at once.
+            height: parent.height;
+            text: root.text;
+            color: Theme.text;
+            font-size: 16px;
+            // Wrapped text starts at the top, not centred.
+            vertical-alignment: root.wrap-text ? top : center;
+            wrap: root.wrap-text ? char-wrap : no-wrap;
+            read-only: true;
+            selection-background-color: Theme.pink;
+            selection-foreground-color: #ffffff;
+        }
+    }
+}
+
+component SectionLabel inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+export component AppWindow inherits Window {
+    title: "Quest Drop";
+    background: Theme.bg;
+    default-font-family: "Inter";
+    default-font-size: 16px;
+    default-font-weight: 400;
+
+    // --- screens: 1 = rejoin, 2 = creator (map) ---
+    // v0.3.25: NO start screen — Yaro: "it should just drop us
+    // into the map straight away". Launch lands on the creator
+    // (full-screen map, search pill, collapsed sheet, last-view
+    // cache restored); COMING BACK lives in the three-dots menu
+    // by the search pill. Screen 0 no longer exists.
+    in-out property <int> screen: 2;
+    // v0.3.25 three-dots menu open state.
+    in-out property <bool> menu-open: false;
+    // v0.3.0 bottom sheet: false = collapsed (handle + summary
+    // over the map), true = expanded (full form slides up over
+    // the map). On wide screens the sheet is a right side panel.
+    in-out property <bool> sheet-expanded: false;
+    // v0.3.23: collapsing the sheet resets the scroll to the
+    // top — the old ScrollView was destroyed on collapse, so
+    // re-expanding always started at the top.
+    changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
+    out property <bool> wide: self.width >= 840px;
+    in property <string> app-version: "0.3.26";
+
+    // v0.3.21: the top search pill sits BELOW the Android
+    // system-bars inset, not at a hardcoded y32. Ramus 0.3.20
+    // (session 06251728, Dec 10, 2026) proved only the bottom
+    // ~15-25px of the pill responded: taps at logical y48/56/
+    // 59/67 were no-ops (no sheet, no pin — so they never
+    // reached Slint dispatch at all), while y72 worked twice.
+    // The pill's TouchArea covers the whole pill (desktop
+    // proves taps at every y), nothing overlaps it (scrim ends
+    // at y32, toast at y104), the backend touch conversion is
+    // clean (offset 0,0; logical = raw / scale) — and a tap
+    // that missed the pill would fall through to the
+    // full-screen map TouchArea and drop a pin, which never
+    // happened. So the dead zone is a fixed screen region at
+    // the top, logical y0..~70: the Android STATUS BAR's
+    // touchable region. Pixel measurement of
+    // test-0.3.20-collapsed.jpg proves the status bar on that
+    // device is ~100-117px tall physical (~69 logical): the
+    // clock/icons sit at physical y46-56, vertically centred
+    // in a bar that tall, while a normal 32px status bar would
+    // centre them at y~27 — and the live/dead boundary
+    // (physical ~117, logical ~69-72) matches it. The app
+    // draws edge-to-edge under the status bar, but the status
+    // bar window owns touches in its own region, so no Slint
+    // geometry/focus fix can ever reach them. The backend
+    // already reports the OS inset as safe-area-insets (max of
+    // systemBars and displayCutout, see the vendored Java
+    // helper) — so the pill sits 12px below THAT, on every
+    // device: on the Ramus device (inset ~69) the pill lands
+    // at y~81, fully below the dead zone; on a normal phone
+    // (inset ~24-28) it lands at y~36-40, near-identical to
+    // the old y32; on desktop (inset 0) it stays at y32. The
+    // 12px gap is 8px of visual breathing room plus 4px of
+    // margin for any inset/boundary mismatch. The scrim grows
+    // to cover the whole inset too, so the clock stays readable
+    // on tall-status-bar devices, and the toast anchors below
+    // the pill (pill-y + 72px) instead of a hardcoded y104.
+    // The changed handler logs the live values for a signed-in
+    // logcat session (trial Ramus cannot see app logs — the
+    // screenshot shows the pill's rendered position instead).
+    in-out property <length> pill-y: max(32px, root.safe-area-insets.top + 12px);
+    changed pill-y => { debug("[inset] safe-area-top:", root.safe-area-insets.top, "pill-y:", root.pill-y); }
+
+    // --- form state (owned by the UI, read by Rust callbacks) ---
+    in-out property <string> sender: "";
+    in-out property <string> avatar-initial: "?";
+    in-out property <string> partner: "";
+    in-out property <string> photo-path: "";
+    in-out property <string> quest-title: "";
+    in-out property <string> quest-details: "";
+    in-out property <int> quest-type: 0;
+    in-out property <int> reward: 0;
+    in-out property <string> location-query: "";
+    in-out property <string> location-label: "";
+    in-out property <bool> has-pin: false;
+    // v0.2.2 tap-anywhere pinning: where the pin is drawn on the
+    // map rectangle, as a fraction of its width/height (0.5 =
+    // centre). pin-visible is false when the pin is off-screen.
+    in-out property <float> pin-x: 0.5;
+    in-out property <float> pin-y: 0.5;
+    in-out property <bool> pin-visible: false;
+    // v0.2.2 live search suggestions (Nominatim results, in the
+    // same order Rust stores them, so picking by index is exact).
+    in-out property <[string]> search-suggestions: [];
+    in-out property <bool> show-suggestions: false;
+    in-out property <string> toast: "";
+    in-out property <string> share-error: "";
+    // v0.3.6: which field the share error is about ("sender",
+    // "partner", "title", "pin", or "" when none) — the field
+    // is highlighted pink, and the error names it, so a share
+    // failure never hides which field was missing (the 0.3.5
+    // generic error hid an empty partner field).
+    in-out property <string> share-missing: "";
+    // v0.3.7: true right after a quest shares successfully —
+    // the fixed footer swaps its static hint ("Sharing needs
+    // a name, a partner, ...") for a success line, so the hint
+    // never reads like a persistent warning after a good share.
+    // Rust resets it on any edit / preset / pin / leave-room /
+    // new-quest, so the hint is back for the next quest.
+    in-out property <bool> share-just-succeeded: false;
+    // v0.3.6: focus-scroll guard — the id of the field the sheet
+    // last scrolled for (-1 = none). A field scrolls the sheet
+    // exactly ONCE per explicit focus; keystrokes while the same
+    // field stays focused never scroll again, so fields never
+    // move under the finger between taps (the 0.3.5 mis-tap that
+    // put the partner's text into the sender field). Reset to -1
+    // when the map, the sheet dead space, or the handle is tapped.
+    in-out property <int> last-focus-field: -1;
+    in-out property <string> share-link: "";
+    in-out property <string> share-code: "";
+    // v0.3.23: estimated pixel widths of the link/code at 16px
+    // Inter (~9.5px/char, set from Rust wherever share-link /
+    // share-code are set), so the LinkField's TextInput is wide
+    // enough for the WHOLE string — the old Field clipped it to
+    // the field width and it read as frozen. The link WRAPS
+    // (see LinkField): share-link-lines is the wrapped line
+    // count (Rust: ceil(chars / 42)), so the whole link is
+    // visible at once with no scroll gesture at all.
+    in-out property <length> share-link-width: 200px;
+    in-out property <length> share-code-width: 200px;
+    in-out property <int> share-link-lines: 1;
+    in-out property <string> room-banner: "";
+    in-out property <string> rejoin-code: "";
+    in-out property <string> rejoin-link: "";
+    in-out property <int> selected-preset: -1;
+    in-out property <int> sent-count: 0;
+    in-out property <[SentQuest]> sent-quests: [];
+    // v0.2.1 progress view (set from Rust in set_sent_quests).
+    in-out property <int> progress-done: 0;
+    in-out property <int> progress-total: 0;
+    in-out property <int> progress-hearts: 0;
+    in-out property <float> progress-fraction: 0.0;
+    in-out property <string> progress-text: "No quests sent yet";
+
+    // --- map tiles, set from Rust (square-tile models) ---
+    // v0.3.6: the map is a MODEL of square tiles, not nine fixed
+    // properties. map-tiles-a is the current view; map-tiles-b
+    // is the next zoom, fading in over A while A scales (see
+    // zoom-scale-a). map-tile-px is the tile size in logical
+    // pixels (window width / 3). The old tile-0..tile-8
+    // properties rendered into non-square cells with
+    // image-fit: cover — the 0.3.5 seam's root cause.
+    in-out property <[MapTile]> map-tiles-a: [];
+    in-out property <[MapTile]> map-tiles-b: [];
+    in-out property <length> map-tile-px: 160px;
+    // v0.3.6 animated zoom: layer A scales about the map centre
+    // (2.0 = one zoom in, 0.5 = one zoom out) while layer B
+    // crossfades in. Both animate ~250ms, so the zoom is a smooth
+    // transition, never a hard swap (the 0.3.5 zoom was a discrete
+    // jump, which read as "a navigator from early 2000x").
+    in-out property <float> zoom-scale-a: 1.0;
+    animate zoom-scale-a { duration: 250ms; easing: ease-in-out; }
+    in-out property <float> tiles-b-opacity: 0.0;
+    animate tiles-b-opacity { duration: 250ms; easing: ease-in-out; }
+    // v0.3.23: the "Loading map..." overlay is GONE — removed
+    // entirely, not just gated. Yaro, on his real phone: "make
+    // it not show at all. No loading map, nothing. We're not
+    // in the 2000s. Google Maps don't do that. Apple Maps don't
+    // do that." Tiles simply appear as they arrive; areas
+    // without tiles yet show the map background or a cached
+    // lower-zoom tile scaled up (see bridge.rs refresh_tiles).
+    // The old map-loading property and its overlay blocks are
+    // deleted — grep the file: neither may come back.
+    // v0.3.3: true only when the auto-retry budget is spent
+    // with tiles still missing — the failure card below shows
+    // with a tap to retry. It is a failure state, not a
+    // loading state, and it only appears when even cached
+    // fallbacks are missing.
+    in-out property <bool> map-load-failed: false;
+    // v0.3.23 photo-smooth pan: the Slint-owned pixel offset
+    // of the rendered map layer (tiles + pin) from the grid
+    // centre. NO animate — the layer translates instantly
+    // under the finger with zero Rust round trip. Rust commits
+    // the offset into the centre (pan-map-by) when it passes
+    // half a tile (~80px) or on release, and drives the fling
+    // through these same properties after release. The centre
+    // target ring is NOT offset — it marks the screen centre.
+    in-out property <length> map-pan-offset-x: 0px;
+    in-out property <length> map-pan-offset-y: 0px;
+    // v0.3.8: the top bar is GONE (user: "remove the top thingy
+    // entirely, it's useless") — no + / - buttons, no "Zoom N"
+    // label, no hint, no bar. The old map-zoom-label property
+    // went with it; zoom is pinch / double-tap only now, and
+    // Rust no longer sets any zoom label.
+
+    in property <[string]> preset-labels: ["Flowers", "Coffee", "Dessert", "Dinner", "Date night", "Pick her up", "Groceries", "Walk"];
+    in property <[length]> preset-widths: [116px, 108px, 116px, 108px, 140px, 148px, 132px, 92px];
+    in property <[string]> type-labels: ["Errands", "Fitness", "Driving", "Shopping", "Food", "Dates", "Gifts", "Home"];
+    // v0.3.23: each quest type has its OWN colour (and its own
+    // drawn shape — see TypeIcon). Yaro, on his real phone:
+    // "the icons for rewards and tasks are very confusing,
+    // they're all just mostly pink and monotone and weird,
+    // kind of bleak." The app keeps its vibrant pink identity,
+    // but the icons are colourful and distinct — tell Food
+    // from Driving from Gifts by the icon alone. Order matches
+    // type-labels: Errands amber, Fitness green, Driving blue,
+    // Shopping violet, Food orange, Dates brand pink, Gifts
+    // teal, Home slate.
+    in property <[color]> type-colors: [#f5a623, #34c759, #2f9dff, #8e6bff, #ff6b2c, #ff2e7e, #2ee6c8, #7c8db0];
+    in property <[length]> type-widths: [140px, 136px, 140px, 152px, 116px, 124px, 124px, 120px];
+    in property <[length]> reward-widths: [88px, 108px, 128px];
+
+    // --- map drag state (v0.3.1): a swipe pans, a short tap drops
+    // a pin. TouchArea.clicked fires on ANY release inside the
+    // area, so the map used to drop a pin at the end of a swipe.
+    // Now the press position and the live drag position are tracked
+    // here and the release decides: within 16px = tap, further = pan.
+    in-out property <length> map-drag-x: 0px;
+    in-out property <length> map-drag-y: 0px;
+    in-out property <bool> map-dragging: false;
+
+    // --- sheet drag state (v0.3.22): Yaro, on his real phone:
+    // "the pop-up thingy at the bottom you can't drag it up or
+    // down to move it up or down like open and close it". The
+    // sheet only opened via the pill / NEW QUEST before this.
+    // Now the handle and the collapsed summary drag it: up to
+    // expand, down to collapse, with a flick snapping the same
+    // way a slow drag does.
+    // The sheet's position is base + drag + settle, so the
+    // bottom stays pinned to the screen bottom (see the sheet
+    // element): sheet-base-y / sheet-base-height are the
+    // ANIMATED rest positions for the current expanded state
+    // (250ms ease-in-out, same as the old sheet animate);
+    // sheet-drag-offset follows the finger UNANIMATED while a
+    // drag is in flight; sheet-settle-offset carries the
+    // release offset back to 0 — NOT with an animate on the
+    // property (that only smooths the assignment itself and
+    // never returns it to 0, which left the sheet stuck
+    // off-screen after the first desktop drag test: settle
+    // stayed at -458px, so y sat at 162 - 458 = -296). The
+    // settle decays on a 16ms timer instead (sheet-settling):
+    // at release the transfer is instant, so the sheet stays
+    // exactly where the finger left it, and the timer glides
+    // the settle to 0 over ~250ms while base animates to the
+    // snapped rest position. Splitting the offset in two is
+    // what makes both halves smooth: if the single offset
+    // animated, the drag would lag the finger; if it did not,
+    // the release would snap.
+    // sheet-travel is the full distance between the collapsed
+    // and expanded positions (height * 0.82 - 156px): the drag
+    // clamps to it, and the snap threshold is 25% of it (see
+    // map::sheet_snap_expanded — the Slint side repeats the
+    // same rule inline, and the two must agree).
+    // Frame correction (the subtle part): the handle TouchArea
+    // MOVES WITH the sheet, so event.y is measured in a frame
+    // that shifts by the offset applied since the last event.
+    // The drag callbacks track the finger in SCREEN space —
+    // event.y plus the total offset in force when the event
+    // arrived — so each move adds exactly the finger's step
+    // since the last move, never a stale total. A naive
+    // offset = event.y - start-y would lag one step behind
+    // the finger and oscillate when the finger stops.
+    in-out property <length> sheet-base-y: root.wide ? 0px : (root.sheet-expanded ? root.height - root.height * 0.82 : root.height - 156px);
+    animate sheet-base-y { duration: 250ms; easing: ease-in-out; }
+    in-out property <length> sheet-base-height: root.wide ? root.height : (root.sheet-expanded ? root.height * 0.82 : 156px);
+    animate sheet-base-height { duration: 250ms; easing: ease-in-out; }
+    in-out property <length> sheet-travel: root.height * 0.82 - 156px;
+    in-out property <length> sheet-drag-offset: 0px;
+    in-out property <length> sheet-settle-offset: 0px;
+    // v0.3.22: NO animate on the settle (see the note above —
+    // an animate only smooths the transfer itself and strands
+    // the sheet off-screen). The timer below decays it.
+    in-out property <bool> sheet-settling: false;
+    // v0.3.23: the sheet's scroll position lives on the ROOT,
+    // not on the Flickable — an id declared inside an `if`
+    // cannot be referenced from outside that `if` at all
+    // (Slint: "Cannot access id", see the handle-back note),
+    // and the content-drag TouchArea and the scrollbar thumb
+    // both sit OUTSIDE the Flickable's `if`. (v0.3.24: the
+    // content-drag TouchArea is gone and the collapse
+    // SwipeGestureHandler now wraps the Flickable; the
+    // scrollbar thumb still sits outside.) The Flickable
+    // binds content-y two-way to sheet-content-y and reports
+    // content-height via its `changed` handler, so the root
+    // properties are always in sync. Collapsing the sheet
+    // resets the scroll to the top (see changed sheet-expanded
+    // below), like the old ScrollView being destroyed.
+    in-out property <length> sheet-content-y: 0px;
+    in-out property <length> sheet-content-height: 0px;
+    in-out property <bool> sheet-dragging: false;
+    in-out property <length> sheet-drag-last-y: 0px;
+    in-out property <length> sheet-drag-last-total: 0px;
+    in-out property <length> sheet-drag-step: 0px;
+    in-out property <bool> sheet-drag-was-tap: false;
+
+    // Sheet drag callbacks (v0.3.22): shared by the handle and
+    // the collapsed summary TouchAreas, so the gesture is one
+    // implementation, not two copies that can drift. The
+    // TouchAreas call these with their own event.y — the
+    // TouchArea's fixed y inside the sheet cancels out of the
+    // delta, so both call sites measure the same finger.
+    // Down / move are pure drag math; release decides tap vs
+    // snap and the TouchArea does its own tap action after
+    // (toggle for the handle, expand for the summary) when
+    // sheet-drag-was-tap is true. On wide screens the sheet is
+    // a side panel, so there is no vertical drag — down still
+    // records the gesture (so release reads it as a tap) and
+    // move stays a no-op, and the TouchArea toggles as before.
+    callback sheet-drag-down(length);
+    callback sheet-drag-move(length);
+    callback sheet-drag-release();
+    callback sheet-drag-cancel();
+    sheet-drag-down(y) => {
+        root.sheet-dragging = true;
+        // A new drag stops any settle still decaying from a
+        // previous release: the frozen settle stays in the
+        // total (last-total below) so the sheet does not jump,
+        // and the next release re-decays the whole total.
+        root.sheet-settling = false;
+        root.sheet-drag-last-y = y;
+        root.sheet-drag-last-total = root.sheet-drag-offset + root.sheet-settle-offset;
+    }
+    sheet-drag-move(y) => {
+        if (!root.sheet-dragging || root.wide) { return; }
+        // Finger step in screen space since the last move:
+        // this event's y plus the total offset in force when
+        // it arrived, minus the same sum at the last event.
+        // (See the frame-correction note on the properties
+        // above.) The step is staged in sheet-drag-step first,
+        // because the last-* stores must keep the ARRIVAL
+        // total (before this event's offset update) for the
+        // next event — storing them after the update would
+        // feed the new offset back into the next delta and
+        // the sheet would lag a step behind the finger.
+        // Accumulate the step into the drag offset, clamped
+        // to the travel in the direction the sheet can go:
+        // collapsed drags up only, expanded drags down only.
+        root.sheet-drag-step = y + root.sheet-drag-offset + root.sheet-settle-offset - root.sheet-drag-last-y - root.sheet-drag-last-total;
+        root.sheet-drag-last-y = y;
+        root.sheet-drag-last-total = root.sheet-drag-offset + root.sheet-settle-offset;
+        root.sheet-drag-offset = clamp(root.sheet-drag-offset + root.sheet-drag-step, root.sheet-expanded ? 0px : -root.sheet-travel, root.sheet-expanded ? root.sheet-travel : 0px);
+    }
+    sheet-drag-release() => {
+        if (!root.sheet-dragging) { return; }
+        root.sheet-dragging = false;
+        // Total offset the finger leaves behind, drag plus any
+        // settle still decaying from a previous release.
+        // Under 10px of finger movement is a tap, not a drag:
+        // the TouchArea toggles after this returns. A real
+        // drag snaps: past 25% of the travel in the other
+        // direction the sheet flips, otherwise it springs
+        // back (same rule as map::sheet_snap_expanded).
+        // Either way the offset transfers into the settle, so
+        // the sheet glides to its rest position instead of
+        // jumping there: the transfer is instant (settle has
+        // no animate, so the sheet stays exactly where the
+        // finger left it), then the settle timer below decays
+        // it to 0 over ~250ms while base animates to the
+        // snapped state. Assigning the settle without the
+        // timer to decay it strands the sheet off-screen —
+        // the first desktop drag test proved it (settle stuck
+        // at -458px, sheet at y = -296).
+        root.sheet-drag-was-tap = root.sheet-drag-offset < 10px && root.sheet-drag-offset > -10px;
+        if (!root.sheet-drag-was-tap) {
+            if (root.sheet-expanded) {
+                if (root.sheet-drag-offset + root.sheet-settle-offset > root.sheet-travel * 0.25) { root.sheet-expanded = false; }
+            } else {
+                if (root.sheet-drag-offset + root.sheet-settle-offset < -root.sheet-travel * 0.25) { root.sheet-expanded = true; }
+            }
+        }
+        root.sheet-settle-offset = root.sheet-drag-offset + root.sheet-settle-offset;
+        root.sheet-drag-offset = 0px;
+        root.sheet-settling = root.sheet-settle-offset != 0px;
+    }
+    sheet-drag-cancel() => {
+        // Gesture cancelled mid-drag (interrupted touch):
+        // spring back to the current rest position — same
+        // transfer as a release that stays put, and the same
+        // timer decay (a transfer with no decay strands the
+        // sheet exactly like a release does).
+        if (!root.sheet-dragging) { return; }
+        root.sheet-dragging = false;
+        root.sheet-settle-offset = root.sheet-drag-offset + root.sheet-settle-offset;
+        root.sheet-drag-offset = 0px;
+        root.sheet-settling = root.sheet-settle-offset != 0px;
+    }
+
+    // v0.3.22 settle timer: decays sheet-settle-offset to 0
+    // after a release/cancel, ~16ms a tick, keeping 70% of
+    // what is left each tick (a -458px transfer is under 2px
+    // after ~16 ticks, about 250ms, the same time base takes
+    // to animate to the snapped rest position). The sheet
+    // glides instead of jumping because the transfer at
+    // release is instant and this decay carries it home.
+    settle-timer := Timer {
+        interval: 16ms;
+        running: root.sheet-settling;
+        triggered => {
+            root.sheet-settle-offset = root.sheet-settle-offset * 0.7;
+            if (root.sheet-settle-offset < 2px && root.sheet-settle-offset > -2px) {
+                root.sheet-settle-offset = 0px;
+                root.sheet-settling = false;
+            }
+        }
+    }
+
+    // --- callbacks into Rust ---
+    callback new-quest();
+    callback coming-back();
+    callback back-to-start();
+    callback sender-edited();
+    callback apply-preset(int);
+    callback search-places();
+    callback location-typed();
+    // v0.3.14: the top search bar reports its TextInput's focus
+    // state to Rust (see Field.focus-changed). Rust logs it as
+    // "[focus] search has-focus=... query_len=..." — the Ramus
+    // proof that a tap on the bar actually lands focus on the
+    // TextInput, so the Android IME path (ensure_focus_and_ime,
+    // which runs only on the TextInput's own Released event)
+    // can run. Grep logcat for "[focus] search".
+    callback search-focus-changed(bool);
+    callback pick-suggestion(int);
+    callback drop-pin();
+    callback drop-pin-at(float, float);
+    // v0.3.15 [hit] log: fires on every map-touch pointer-down,
+    // with the tap as a fraction of the map rectangle. It is the
+    // third leg of the top-edge proof (with the backend [touch]
+    // log and the [focus] log): a top-edge search tap that
+    // reaches the map logs here; one that reaches the search
+    // logs [focus]; one that logs neither never reached Slint
+    // dispatch at all. It changes nothing about hit-testing —
+    // it only reports, inside the existing pointer-event handler.
+    callback map-pointer-down(float, float);
+    // v0.3.12: BACK is one decision, made here, not in two
+    // places. The creator FocusScope's capture-key-pressed calls
+    // this when something has focus; the native Android fallback
+    // (vendored backend + bridge.rs) calls it when nothing has
+    // focus and Slint reports Back unhandled. Returns true when
+    // Back was consumed (sheet collapsed / went home), false on
+    // the start screen so the activity finishes normally.
+    callback handle-back() -> bool;
+    // v0.3.4: the pan-arrow buttons are gone (drag pans), and
+    // v0.3.8 removed the top bar entirely — but the callback
+    // stays declared: Rust still wires it, and dragging the map
+    // pans through pan-map-by instead.
+    callback pan-map(string);
+    // v0.3.1: pan by a drag, as fractions of the map rectangle
+    // (finger moved right/down = positive). Rust moves the centre
+    // the opposite way, so the map content follows the finger.
+    // v0.3.23: pan-map-by is now only the COMMIT — the Slint
+    // side translates the layer continuously via map-pan-offset
+    // and calls this when the offset passes half a tile (~80px)
+    // or on release. pan-moved reports each incremental pixel
+    // delta for the fling velocity; pan-released starts the
+    // inertial fling from those samples.
+    callback pan-map-by(float, float);
+    callback pan-moved(float, float);
+    callback pan-released();
+    callback zoom-map(int);
+    // v0.3.8: pinch zoom is now the ONLY zoom path besides
+    // double-tap — the top bar's + / - buttons are gone. The
+    // ScaleRotateGestureHandler on the map reports its
+    // cumulative scale (1.0 at gesture start); Rust maps it to
+    // whole zoom steps (map::pinch_target_zoom). Double-tap
+    // zooms in one step too: Rust detects the second tap in
+    // drop-pin-at (is_double_tap) and zooms instead of
+    // dropping a second pin at the same spot.
+    callback pinch-started();
+    callback pinch-updated(float);
+    callback pinch-ended();
+    // v0.3.3: tap the tile-load failure state to retry the
+    // failed tiles (resets the retry budget, re-fetches).
+    callback retry-tiles();
+    callback share-quest();
+    callback delete-quest(string);
+    callback toggle-done(string);
+    callback copy-link(string);
+    // v0.3.23: copy the pairing code to the real clipboard
+    // (see bridge.rs on_copy_code) — the old code had no code
+    // copy at all, and copy-link copied nothing.
+    callback copy-code();
+    callback open-code(string);
+    callback open-link(string);
+    callback leave-room();
+    callback pick-photo();
+
+    // v0.3.12: the single BACK decision (see the callback
+    // declaration above). Creator: an expanded sheet collapses
+    // first; a collapsed sheet goes home. Rejoin: back to start.
+    // Start screen: false — nothing to go back to, so the
+    // native fallback lets the activity finish (normal exit).
+    // NOTE: this deliberately does NOT blur the field here —
+    // `creator-focus` is declared inside the `if root.screen
+    // == 2` block and cannot be referenced from the root at
+    // all (Slint: "Cannot access id"). The blur lives in the
+    // FocusScope's capture-key-pressed handler below, which is
+    // the only path where a field can be focused: the native
+    // fallback only runs when NOTHING has focus, so there is no
+    // keyboard to dismiss on that path.
+    handle-back() => {
+        // v0.3.25: menu open -> Back just closes it.
+        if (root.menu-open) {
+            root.menu-open = false;
+            return true;
+        }
+        if (root.screen == 2) {
+            if (root.sheet-expanded) {
+                root.sheet-expanded = false;
+                root.show-suggestions = false;
+                return true;
+            }
+            // v0.3.25: no start screen to fall back to — Back
+            // on the collapsed map exits normally.
+            return false;
+        } else if (root.screen == 1) {
+            // Clear the rejoin fields on LEAVING (both ends
+            // covered), then back to the map.
+            root.rejoin-code = "";
+            root.rejoin-link = "";
+            root.screen = 2;
+            return true;
+        }
+        return false;
+    }
+
+    // Toast stays up 6 seconds in v0.2.1 (was 3.5s) so it is
+    // visible in screenshots and on slow reads.
+    Timer {
+        interval: 6000ms;
+        running: root.toast != "";
+        triggered => { root.toast = ""; }
+    }
+
+    // v0.3.0: the root is a plain Rectangle (not a VerticalLayout)
+    // so the toast can be an overlay floating at the top of the
+    // screen, and so the creator screen can layer a full-screen map
+    // with a bottom sheet over it — layouts cannot overlap their
+    // children, but a plain Rectangle can.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+        // Header: title + tagline on the left, version on the
+        // right, vertically centred. v0.2.1 fix: the version is
+        // its own right-aligned column, so it can never overlap
+        // the title (Bug 6 in v0.2.0). v0.2.2: the top padding
+        // is 34px, not 16px — the Android status-bar clock was
+        // drawing over the "Q" of QUEST DROP (a small white mark
+        // on the Q in every screenshot), because the header sat
+        // under the translucent status bar with no top inset.
+        // v0.3.5: 56px, not 34px — the 0.3.4 Ramus test still
+        // caught the clock half-hidden behind the header's
+        // top-left corner on some creator shots, so the status
+        // bar on that device is taller than 34px. The header
+        // is 120px tall now (was 104px) so the title + tagline
+        // still fit under the bigger inset.
+        if root.screen == 1: Rectangle {
+            height: 120px;
+            background: Theme.bg;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 56px;
+                padding-bottom: 10px;
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "QUEST DROP";
+                        color: Theme.text;
+                        font-size: 26px;
+                        font-weight: 800;
+                    }
+                    Text {
+                        text: "Write the mission, drop a pin, and share it.";
+                        color: Theme.muted;
+                        font-size: 14px;
+                    }
+                }
+                Text {
+                    text: "v" + root.app-version;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        // Pink accent bar under the header.
+        if root.screen == 1: Rectangle {
+            height: 3px;
+            background: @linear-gradient(90deg, Theme.pink, Theme.pink-soft);
+        }
+
+        // ---- Rejoin screen ----
+        if root.screen == 1: ScrollView {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Text {
+                    text: "COMING BACK";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: "Enter the pairing code from your share panel to reopen a room.";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                SectionLabel { text: "PAIRING CODE"; }
+                Field {
+                    placeholder: "DROP-XXXX-XXXX-XXXX";
+                    value <=> root.rejoin-code;
+                    // v0.3.18: select-all on focus — a second
+                    // attempt types over the old code instead of
+                    // inserting at a mid-text cursor (see
+                    // Field.select-all-on-focus).
+                    select-all-on-focus: true;
+                    // v0.3.7: Enter / Done on the keyboard opens
+                    // the room directly — a path that never
+                    // depends on a button tap landing after the
+                    // keyboard hides.
+                    accepted => { root.open-code(root.rejoin-code); }
+                }
+                QButton {
+                    label: "OPEN ROOM";
+                    primary: true;
+                    enabled: root.rejoin-code != "";
+                    // v0.3.7: `pressed`, not `clicked` — the
+                    // 0.3.6 Ramus test needed three taps here,
+                    // because the first tap hides the keyboard,
+                    // the window grows, the ScrollView re-layouts,
+                    // and the button has moved by release time.
+                    // Press fires before any of that can move it.
+                    pressed => { root.open-code(root.rejoin-code); }
+                }
+                Text {
+                    text: "or open a share link";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                }
+                SectionLabel { text: "SHARE LINK"; }
+                Field {
+                    placeholder: "https://raggedybluebox.github.io/quest-drop/#...";
+                    value <=> root.rejoin-link;
+                    // v0.3.18: select-all on focus, same as the
+                    // code field above.
+                    select-all-on-focus: true;
+                    // v0.3.7: Enter / Done opens the link (same
+                    // keyboard-path reasoning as the code field).
+                    accepted => { root.open-link(root.rejoin-link); }
+                }
+                QButton {
+                    label: "OPEN LINK";
+                    primary: false;
+                    enabled: root.rejoin-link != "";
+                    // v0.3.7: `pressed`, not `clicked` — same
+                    // keyboard-hide layout-shift hazard as OPEN
+                    // ROOM (see above).
+                    pressed => { root.open-link(root.rejoin-link); }
+                }
+                QButton {
+                    label: "< Back";
+                    primary: false;
+                    clicked => { root.back-to-start(); }
+                }
+                Text {
+                    text: "A code looks like DROP-AAAA-AAAA-AAAA.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                }
+                // v0.3.1: 48px nav-bar safe area, same as start.
+                Rectangle { height: 48px; }
+            }
+        }
+        } // root VerticalLayout closes here (v0.3.14): everything after
+        // this — the creator screen and the toast — is an overlay, a
+        // direct child of the plain root Rectangle. A layout child
+        // cannot set y (the layout sets it), and a full-screen
+        // FocusScope inside the layout feeds its size back into it.
+
+        // ---- Creator screen (v0.3.0): full-screen map + bottom sheet ----
+        // The map IS the interface now, Apple Maps style: it fills the
+        // whole screen the moment the creator opens, you can pan/zoom it
+        // and tap anywhere to drop a pin, and the pin stays. The creator
+        // form lives in a bottom sheet that pops out from the bottom over
+        // the map — collapsed it is a handle + a one-line summary, expanded
+        // it is the full form (names, quest, presets, type, reward, search,
+        // sent quests, SHARE QUEST, credit). On wide screens (>=840px) the
+        // sheet becomes a side panel on the right instead of a bottom
+        // sheet. Layout inspiration from the website's map prominence is
+        // fine; the code, assets, and DROP- pairing codes are our own.
+        // v0.3.1: the creator is a FocusScope, not a plain
+        // Rectangle, so tapping the map can take keyboard focus
+        // AWAY from a text field (creator-focus.focus()). That
+        // dismisses the keyboard. v0.3.2: the native Android
+        // cursor handle itself is DISABLED by the vendored
+        // backend patch (it used to stay floating over the UI
+        // after the field scrolled away, because nothing ever
+        // took focus off the field — and even focusing away did
+        // not reliably hide it, since Slint only re-positions
+        // it on the next set_imm_data Update).
+            // v0.3.14: the top search bar lives OUTSIDE creator-focus now (see below).
+        if root.screen == 2: creator-root := FocusScope {
+            width: parent.width;
+            height: parent.height;
+            // v0.3.14: the size bindings are safe again — the parent is
+            // the plain root Rectangle now, not the VerticalLayout, so
+            // nothing feeds back into a layout.
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            creator-focus := FocusScope {
+            width: parent.width;
+            height: parent.height;
+            // v0.3.12: BACK is decided once, in the root
+            // handle-back callback (see the callback declaration
+            // near the top of the root). This handler is only the
+            // focused path — it fires when something HAS focus.
+            // The native Android fallback (vendored backend +
+            // bridge.rs) calls the same handle-back when NOTHING
+            // has focus, which is the case this handler could
+            // never see: Slint routes Key.Back only to a focused
+            // item's ancestors, so an expanded sheet with no
+            // field ever tapped left Back unhandled and the
+            // activity finished (Ramus 0.3.11, session
+            // 0af71aab, reproduced twice). The blur lives here,
+            // not in handle-back: `creator-focus` cannot be
+            // referenced from the root, and only this path can
+            // have a focused field (and a keyboard up) anyway.
+            // Other keys: reject, so typing still reaches the
+            // fields.
+            capture-key-pressed(event) => {
+                if (event.text == Key.Back) {
+                    if (root.sheet-expanded) {
+                        creator-focus.focus();
+                        root.last-focus-field = -1;
+                    }
+                    if (root.handle-back()) { accept } else { reject }
+                } else {
+                    reject
+                }
+            }
+            // ---- full-screen map: it IS the interface ----
+            map-rect := Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: Theme.map-bg;
+                clip: true;
+                // v0.3.6: the map is a TILE MODEL, not nine
+                // fixed properties. Each tile is drawn SQUARE at
+                // exactly map-tile-px with `image-fit: fill` —
+                // no cropping, no upscale. The old code rendered
+                // the 9 tiles into 3 non-square cells
+                // (160x300px on a 480x900 phone) with
+                // `image-fit: cover`, so each tile was scaled to
+                // cover the cell and cropped horizontally — each
+                // column showed only the centre slice of its tile
+                // at ~2.5x upscale, geographically discontinuous
+                // between columns, blurry, with a hard
+                // tone/sharpness step at every column boundary
+                // (the 0.3.5 seam at x~0.31). Grading is
+                // deterministic per pixel and could never explain
+                // it; the RENDER was the cause. Layer A is the
+                // current view; layer B is the next zoom, fading
+                // in over A while A scales (see zoom-scale-a).
+                // Both layers scale about the map CENTRE, so the
+                // centre tile stays put during a zoom.
+                // v0.3.23: both layers carry the pan offset —
+                // the rendered map translates continuously under
+                // the finger (see map-pan-offset-x/y at the
+                // root). The loading overlay that used to sit
+                // here is DELETED: "Loading map..." never shows
+                // any more, not even on cold start — tiles
+                // simply appear as they arrive over the map
+                // background or a scaled-up parent tile.
+                for tile in root.map-tiles-a: Image {
+                    source: tile.image;
+                    x: (tile.x - parent.width / 2) * root.zoom-scale-a + parent.width / 2 + root.map-pan-offset-x;
+                    y: (tile.y - parent.height / 2) * root.zoom-scale-a + parent.height / 2 + root.map-pan-offset-y;
+                    width: root.map-tile-px * root.zoom-scale-a;
+                    height: root.map-tile-px * root.zoom-scale-a;
+                    image-fit: fill;
+                }
+                for tile in root.map-tiles-b: Image {
+                    source: tile.image;
+                    x: tile.x + root.map-pan-offset-x;
+                    y: tile.y + root.map-pan-offset-y;
+                    width: root.map-tile-px;
+                    height: root.map-tile-px;
+                    image-fit: fill;
+                    opacity: root.tiles-b-opacity;
+                }
+                    // v0.3.3 failure state: when the auto-retry
+                    // budget is spent with tiles still missing,
+                    // the loading overlay clears and THIS shows
+                    // instead — "Loading map..." never spins
+                    // forever. Tapping it retries the failed
+                    // tiles (Rust resets the budget and
+                    // re-fetches; failed tiles were never cached,
+                    // so they are not stranded). It sits in the
+                    // middle of the map, above the tiles and
+                    // below the sheet, so it is always tappable.
+                    if root.map-load-failed: Rectangle {
+                        x: 24px;
+                        y: (parent.height - 120px) / 2;
+                        width: parent.width - 48px;
+                        height: 120px;
+                        border-radius: 16px;
+                        background: #222838;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 6px;
+                            Text {
+                                text: "Map tiles could not load";
+                                color: Theme.text;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Tap to retry";
+                                color: Theme.pink-soft;
+                                font-size: 14px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            clicked => { root.retry-tiles(); }
+                        }
+                    }
+                    // The pin, drawn where the user tapped (or at
+                    // the centre for DROP PIN HERE). It moves when
+                    // the map pans or zooms — its position comes
+                    // from Rust (pin-x / pin-y fractions).
+                    // v0.3.6: the pin scales WITH the map during
+                    // a zoom animation (same centre-scale as the
+                    // tiles), so it stays on its spot while the
+                    // tiles grow under it.
+                    // v0.3.23: the pin carries the pan offset
+                    // too, so it stays glued to its street while
+                    // the layer translates under the finger.
+                    if root.has-pin && root.pin-visible: GiftMark {
+                        x: (parent.width * root.pin-x - parent.width / 2) * root.zoom-scale-a + parent.width / 2 - 26px + root.map-pan-offset-x;
+                        y: (parent.height * root.pin-y - parent.height / 2) * root.zoom-scale-a + parent.height / 2 - 26px + root.map-pan-offset-y;
+                        box-size: 52px;
+                    }
+                    if root.has-pin && root.pin-visible: Rectangle {
+                        x: (parent.width * root.pin-x + 14px - parent.width / 2) * root.zoom-scale-a + parent.width / 2 + root.map-pan-offset-x;
+                        y: (parent.height * root.pin-y - 34px - parent.height / 2) * root.zoom-scale-a + parent.height / 2 + root.map-pan-offset-y;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.pink;
+                        HeartIcon {
+                            x: 6px;
+                            y: 6px;
+                            heart-size: 16px;
+                            heart-color: #ffffff;
+                        }
+                    }
+                    // No pin yet: a pink target ring at the centre
+                    // shows where DROP PIN HERE will drop it.
+                    if !root.has-pin: Rectangle {
+                        x: parent.width / 2 - 16px;
+                        y: parent.height / 2 - 16px;
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 16px;
+                        border-width: 3px;
+                        border-color: Theme.pink;
+                    }
+                    if !root.has-pin: Rectangle {
+                        x: parent.width / 2 - 4px;
+                        y: parent.height / 2 - 4px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.pink;
+                    }
+                    // Tap anywhere on the map to drop a manual pin
+                    // at that exact spot (v0.2.2). v0.3.1: tap vs
+                    // drag is decided here, not by `clicked` —
+                    // `clicked` fires on ANY release inside the
+                    // area, so a swipe used to drop a pin at its
+                    // endpoint instead of panning. Now: press
+                    // records the start, a move past 16px marks
+                    // the gesture a drag, and release drops a pin
+                    // only for a tap, or pans by the drag delta.
+                    // Pressing the map also takes focus off any
+                    // text field, hiding the keyboard and the
+                    // native cursor handle (see creator-focus).
+                    // v0.3.4: pinch zoom. Slint 1.19's
+                    // ScaleRotateGestureHandler supports
+                    // touchscreens on all platforms, and the
+                    // Android backend forwards per-pointer
+                    // MotionEvents, so two-finger touch reaches
+                    // the core's pinch recogniser. The handler
+                    // wraps the map TouchArea: while a pinch is
+                    // active it intercepts other events, so a
+                    // pinch never also drops a pin or pans.
+                    pinch := ScaleRotateGestureHandler {
+                        started => { root.pinch-started(); }
+                        updated => { root.pinch-updated(self.scale); }
+                        ended => { root.pinch-ended(); }
+                        cancelled => { root.pinch-ended(); }
+                    map-touch := TouchArea {
+                        // v0.3.8: NO double-clicked handler here
+                        // any more — it fired zoom-map(1) AND the
+                        // pointer-up below dropped a pin, so a
+                        // double-tap zoomed AND re-dropped the
+                        // pin. Double-tap is now detected in
+                        // Rust (is_double_tap in drop-pin-at):
+                        // the second tap within 400ms at the
+                        // same spot zooms in instead of dropping
+                        // a second pin. One path, no double zoom.
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down) {
+                                // v0.3.15 [hit] log (see the
+                                // callback declaration): report
+                                // the tap's fractions to Rust.
+                                root.map-pointer-down(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height);
+                                creator-focus.focus();
+                                // v0.3.8: a map tap also hides the
+                                // top search suggestions (Apple
+                                // Maps behaviour — tapping the map
+                                // dismisses search).
+                                root.show-suggestions = false;
+                                root.menu-open = false;
+                                // v0.3.6: a map tap resets the
+                                // focus-scroll guard, so the next
+                                // field tap scrolls exactly once
+                                // again instead of never scrolling.
+                                root.last-focus-field = -1;
+                                root.map-drag-x = map-touch.mouse-x;
+                                root.map-drag-y = map-touch.mouse-y;
+                                root.map-dragging = false;
+                            } else if (event.kind == PointerEventKind.up) {
+                                if (!root.map-dragging) {
+                                    root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height);
+                                } else {
+                                    // v0.3.23: commit the residual
+                                    // pan offset (the part under
+                                    // the half-tile threshold),
+                                    // then start the fling from
+                                    // the drag's velocity — the
+                                    // map glides on after release
+                                    // instead of stopping dead.
+                                    root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
+                                    root.map-pan-offset-x = 0px;
+                                    root.map-pan-offset-y = 0px;
+                                    root.pan-released();
+                                }
+                                root.map-dragging = false;
+                            } else if (event.kind == PointerEventKind.cancel) {
+                                root.map-pan-offset-x = 0px;
+                                root.map-pan-offset-y = 0px;
+                                root.map-dragging = false;
+                            }
+                        }
+                        moved => {
+                            // v0.3.23 photo-smooth pan: the layer
+                            // translates CONTINUOUSLY in Slint,
+                            // pixel by pixel, with NO Rust round
+                            // trip and NO tile re-layout — the
+                            // offset properties above are the
+                            // whole drag. Rust only commits the
+                            // centre (pan-map-by) when the
+                            // accumulated offset passes half a
+                            // tile (~80px), and samples the
+                            // velocity for the release fling.
+                            // That is what 0.3.22 still did
+                            // wrong: every `moved` event called
+                            // pan-map-by, which re-quantized the
+                            // centre to the tile grid and rebuilt
+                            // the whole 32-image tile model (and
+                            // set map-loading whenever any tile
+                            // missed) — so the map stepped and
+                            // flashed on every little move.
+                            // The 16px threshold still decides
+                            // tap vs drag first, so a tap never
+                            // pans; and `moved` also fires on
+                            // hover without a press (desktop
+                            // mouse), which the map-dragging
+                            // guard keeps from panning.
+                            if (map-touch.mouse-x - map-touch.pressed-x > 16px || map-touch.pressed-x - map-touch.mouse-x > 16px || map-touch.mouse-y - map-touch.pressed-y > 16px || map-touch.pressed-y - map-touch.mouse-y > 16px) {
+                                root.map-dragging = true;
+                            }
+                            if (root.map-dragging) {
+                                root.map-pan-offset-x = root.map-pan-offset-x + (map-touch.mouse-x - root.map-drag-x);
+                                root.map-pan-offset-y = root.map-pan-offset-y + (map-touch.mouse-y - root.map-drag-y);
+                                root.pan-moved((map-touch.mouse-x - root.map-drag-x) / 1px, (map-touch.mouse-y - root.map-drag-y) / 1px);
+                                // Half a tile: commit the centre
+                                // and reset the offset, so the
+                                // layer never drifts far from the
+                                // grid and the tiles refresh
+                                // smoothly mid-drag.
+                                if (root.map-pan-offset-x > 80px || root.map-pan-offset-x < -80px || root.map-pan-offset-y > 80px || root.map-pan-offset-y < -80px) {
+                                    root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
+                                    root.map-pan-offset-x = 0px;
+                                    root.map-pan-offset-y = 0px;
+                                }
+                            }
+                            root.map-drag-x = map-touch.mouse-x;
+                            root.map-drag-y = map-touch.mouse-y;
+                        }
+                    }
+                    }
+                            }
+            // DROP PIN HERE: a floating pink pill just above the sheet
+            // (phone, collapsed: the collapsed sheet is 156px tall,
+            // so the 52px pill sits at 156 + 12 gap above the bottom)
+            // or above the bottom of the map area (wide side panel).
+            // Hidden while the phone sheet is expanded, because the
+            // sheet covers that spot. v0.3.0 fix: the first version
+            // put it at parent.height - 76px, which is INSIDE the
+            // collapsed sheet's area, so the sheet painted over it.
+            QButton {
+                x: root.wide ? (parent.width - 440px) / 2 - 90px : parent.width / 2 - 90px;
+                // v0.3.1: the collapsed sheet is 156px tall now
+                // (132px + 24px nav-bar safe area), so the pill
+                // sits 156 + 12 gap above the bottom.
+                y: root.wide ? parent.height - 76px : parent.height - 220px;
+                width: 180px;
+                label: "DROP PIN HERE";
+                primary: true;
+                visible: root.wide || !root.sheet-expanded;
+                clicked => { root.drop-pin(); }
+            }
+            // ---- bottom sheet (phones) / side panel (wide) ----
+            sheet := Rectangle {
+                x: root.wide ? (root.sheet-expanded ? parent.width - 440px : parent.width - 64px) : 0px;
+                // v0.3.1: the collapsed sheet is 156px tall, not
+                // 132px — the extra 24px is the Android nav-bar
+                // safe area. In 0.3.0 the sheet bottom sat under
+                // the nav bar, so "Tap to create your quest ^"
+                // was overlapped by the system back button and the
+                // photo note sat partly under the nav bar.
+                // v0.3.22: the position is base + drag + settle
+                // (see the sheet-drag properties at the root):
+                // the animated rest position for the current
+                // expanded state, plus the finger's live drag
+                // offset, plus the release offset decaying back
+                // to 0. The height shrinks by the same total, so
+                // the sheet's bottom stays pinned to the screen
+                // bottom while its top follows the finger. Only
+                // x and width animate here now — y and height
+                // must NOT, or the sheet-level animate would
+                // smooth the drag offset itself and the sheet
+                // would lag the finger (the base and settle
+                // properties carry their own 250ms animates).
+                y: root.sheet-base-y + root.sheet-drag-offset + root.sheet-settle-offset;
+                width: root.wide ? (root.sheet-expanded ? 440px : 64px) : parent.width;
+                height: root.sheet-base-height - root.sheet-drag-offset - root.sheet-settle-offset;
+                background: Theme.bg;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: Theme.border;
+                animate x, width { duration: 250ms; easing: ease-in-out; }
+                // Handle bar, always on top of the sheet.
+                Rectangle {
+                    x: (parent.width - 48px) / 2;
+                    y: 8px;
+                    width: 48px;
+                    height: 5px;
+                    border-radius: 3px;
+                    background: Theme.border;
+                }
+                // v0.3.2: the sheet eats taps on its own dead
+                // space (gaps between rows, labels, padding).
+                // Without this, a tap on empty sheet space falls
+                // through to the full-screen map TouchArea
+                // underneath and drops a pin at that spot —
+                // caught on desktop: tapping the gap between the
+                // LOCATION label and the search field, and the
+                // gap above "< Leave room", both moved the pin.
+                // This sits BELOW the handle TouchArea, the
+                // collapsed summary TouchArea and the ScrollView,
+                // so those still get their own taps and drags;
+                // it only catches what falls through them, and
+                // it blurs any focused field like a map tap does.
+                TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    clicked => { creator-focus.focus(); root.last-focus-field = -1; }
+                }
+                // Drag the handle to expand / collapse the sheet
+                // (v0.3.22 — Yaro's real-phone complaint: the
+                // sheet could not be dragged up or down at all).
+                // The drag itself lives in the shared root
+                // callbacks (sheet-drag-down / -move / -release):
+                // this TouchArea only feeds them its pointer
+                // positions and does the tap action when the
+                // release says it was a tap. A tap still
+                // toggles, exactly as before — collapsing blurs
+                // any focused field first, so the keyboard and
+                // the native cursor handle go away with the form
+                // (v0.3.1 teardrop fix), and hides stale
+                // suggestions. A drag snaps at release (past
+                // 25% of the travel flips, otherwise springs
+                // back) and never toggles. On wide screens the
+                // sheet is a side panel, so the gesture is a tap
+                // that toggles the rail / panel, as before.
+                handle-touch := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 28px;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) { root.sheet-drag-down(handle-touch.mouse-y); }
+                        else if (event.kind == PointerEventKind.up) {
+                            root.sheet-drag-release();
+                            if (root.sheet-drag-was-tap) {
+                                if (root.sheet-expanded) { creator-focus.focus(); root.show-suggestions = false; }
+                                root.last-focus-field = -1;
+                                root.sheet-expanded = !root.sheet-expanded;
+                            }
+                        }
+                        else if (event.kind == PointerEventKind.cancel) { root.sheet-drag-cancel(); }
+                    }
+                    moved => { root.sheet-drag-move(handle-touch.mouse-y); }
+                }
+                // Collapsed summary (phones): pin + quest at a glance.
+                // v0.3.1: the third line shows the quest description
+                // (one elided line) when one is set — before this
+                // the description was invisible everywhere except
+                // the form field itself. The 24px bottom padding
+                // is the nav-bar safe area (see the sheet height).
+                if !root.wide && !root.sheet-expanded: VerticalLayout {
+                    x: 0px;
+                    y: 28px;
+                    width: parent.width;
+                    height: parent.height - 28px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-bottom: 24px;
+                    spacing: 2px;
+                    // v0.3.2: both lines elide — the "Pinned:"
+                    // line used to truncate mid-word at the right
+                    // edge ("Pinned: 1026, 18th Street, Miami
+                    // Beach, Miami-[") with no "...", because it
+                    // had no wrap/elision and the label can be a
+                    // full reverse-geocoded address.
+                    Text {
+                        text: root.has-pin ? (root.location-label == "" ? "Pinned location" : "Pinned: " + root.location-label) : "Tap the map to drop a pin";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.quest-title == "" ? "New Quest - names, quest, and sharing live here" : root.quest-title;
+                        color: Theme.muted;
+                        font-size: 14px;
+                        overflow: elide;
+                    }
+                    if root.quest-details != "": Text {
+                        text: root.quest-details;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                    if root.quest-details == "": Text {
+                        text: "Tap to create your quest ^";
+                        color: Theme.pink;
+                        font-size: 13px;
+                        font-weight: 700;
+                    }
+                }
+                // The whole collapsed sheet is tappable to expand
+                // it — and draggable up to expand it (v0.3.22,
+                // same shared drag callbacks as the handle: a
+                // tap expands, a drag up past 25% of the travel
+                // expands, a short drag springs back down).
+                if !root.wide && !root.sheet-expanded: summary-touch := TouchArea {
+                    x: 0px;
+                    y: 28px;
+                    width: parent.width;
+                    height: parent.height - 28px;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) { root.sheet-drag-down(summary-touch.mouse-y); }
+                        else if (event.kind == PointerEventKind.up) {
+                            root.sheet-drag-release();
+                            if (root.sheet-drag-was-tap) { root.sheet-expanded = true; }
+                        }
+                        else if (event.kind == PointerEventKind.cancel) { root.sheet-drag-cancel(); }
+                    }
+                    moved => { root.sheet-drag-move(summary-touch.mouse-y); }
+                }
+                // Collapsed rail (wide): a slim strip with an expand chevron.
+                if root.wide && !root.sheet-expanded: Text {
+                    x: 0px;
+                    y: parent.height / 2 - 14px;
+                    width: parent.width;
+                    height: 28px;
+                    text: "<";
+                    color: Theme.pink;
+                    font-size: 22px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.wide && !root.sheet-expanded: TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    clicked => { root.sheet-expanded = true; }
+                }
+                // Expanded: the full form, scrolling inside the sheet.
+                // The search suggestions live in this ScrollView, so
+                // they scroll into view instead of hiding behind the
+                // keyboard the way they did in 0.2.3.
+                // v0.3.1: "NEW QUEST" is a FIXED header above the
+                // ScrollView, not its first item — in 0.3.0 it
+                // scrolled with the form and clipped to "NEW QUES I"
+                // at the sheet's top edge in some scroll positions.
+                // v0.3.18: "< Leave room" lives in this fixed
+                // header now, not as the first item of the
+                // scrolling form. In 0.3.17 it hid under the
+                // header at the top scroll position and could not
+                // be re-tapped (the Ramus tester had to use BACK
+                // to leave instead); in the header it is reachable
+                // at EVERY scroll position. It is always visible
+                // when the sheet is expanded, exactly like the old
+                // button — tapping it with no room loaded just
+                // clears the draft and goes home, which is what
+                // the old button did too. It fires on pointer
+                // DOWN, not on release (v0.3.11): the header
+                // moves when the keyboard hides — the sheet top
+                // is at 0.18 x height, so it shifts ~32px — and
+                // a release can land outside after that shift,
+                // exactly the 0.3.10 failure. A drag starting on
+                // the link is a dead gesture (the header never
+                // scrolls), so press-firing costs nothing here.
+                if root.sheet-expanded: HorizontalLayout {
+                    x: 20px;
+                    y: 28px;
+                    width: parent.width - 40px;
+                    height: 32px;
+                    spacing: 12px;
+                    Text {
+                        text: "NEW QUEST";
+                        color: Theme.text;
+                        font-size: 22px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Rectangle {
+                        width: 128px;
+                        height: 32px;
+                        Text {
+                            text: "< Leave room";
+                            color: Theme.pink;
+                            font-size: 16px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            // v0.3.11: fire on pointer DOWN (see
+                            // the header comment above) — the old
+                            // QButton did this through its pressed
+                            // callback; this plain TouchArea fires
+                            // the same way directly.
+                            pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.leave-room(); } }
+                        }
+                    }
+                }
+                // v0.3.23 sheet swipe-down from ANYWHERE at
+                // scroll-top (Yaro, on his real phone: "you
+                // should be able to swipe it down whenever
+                // you're at the very top... you need to reach
+                // for that little pill at the top to be able
+                // to swipe the bottom panel down"). Why the
+                // ScrollView could never do this: its internal
+                // Flickable captures every vertical drag while
+                // the content overflows (should_capture_mouse_
+                // direction), and with bounce off on Android
+                // (AutoBool::Auto = iOS only) the drag clamps
+                // at content-y 0 — the gesture is swallowed
+                // with zero observable effect, so no watcher
+                // could ever see it. The fix is a raw Flickable
+                // with interactive: false (it forwards events
+                // to elements underneath) plus the content-drag
+                // TouchArea below it, which owns the scroll and
+                // the collapse: at scroll-top a downward drag
+                // collapses the sheet (same shared sheet-drag
+                // callbacks as the handle); below scroll-top it
+                // scrolls the content toward the top first, and
+                // only once it reaches the top does a further
+                // downward drag collapse it — Apple Maps
+                // behaviour. The Flickable's children (the
+                // form fields, pills, buttons) still get their
+                // own taps first, since they sit above the
+                // TouchArea; a swipe starting on a text field
+                // selects text instead of collapsing, which is
+                // correct. Focus-scroll still sets content-y
+                // directly (same property, same values).
+                // v0.3.24: the content-drag TouchArea is GONE.
+                // It owned the sheet scroll in 0.3.23, but its
+                // Pressed handler grabbed the mouse on press, so
+                // any drag starting on a pill, field or button
+                // never reached it — and at scroll-top it claimed
+                // EVERY drag as a sheet drag, so an upward drag
+                // at scroll-top did nothing at all (the sheet
+                // cannot move up when expanded). The sheet capped
+                // at TYPE and the share panel was unreachable
+                // (Ramus 0.3.23 blocker; measured content height
+                // 1717 vs viewport 538, so the max scroll was
+                // never the problem — gesture ownership was).
+                //
+                // The scroll is back on an INTERACTIVE Flickable
+                // (the 0.3.22 behaviour: it captures drags from
+                // anywhere, including pill starts, and taps on
+                // pills, fields and buttons all work). The
+                // collapse swipe is a SwipeGestureHandler, and
+                // it must be the Flickable's PARENT, as here:
+                // as a sibling above the Flickable, its 100ms
+                // press delay aborts the press walk and the
+                // delayed-press replay never reaches the
+                // Flickable's subtree, so every tap inside the
+                // sheet was eaten and an interactive Flickable
+                // under it could never capture a drag (both
+                // proven on desktop). As the parent, the replay
+                // covers the Flickable, taps and scrolls work,
+                // and the handler's filter intercepts only a
+                // downward drag at scroll-top (handle-swipe-down
+                // is bound to content-y == 0), driving the same
+                // shared sheet-drag callbacks as the handle.
+                // Known limits, proven on desktop: a downward
+                // drag from below scroll-top scrolls to the top
+                // and clamps there (the handler cannot take the
+                // drag over mid-gesture — after the press replay
+                // it is off the grab stack), so collapsing takes
+                // a second swipe; and a press held still for
+                // over 100ms before dragging down does not
+                // collapse either (the handle still does). A
+                // natural swipe at the top collapses.
+                if root.sheet-expanded: sheet-swipe := SwipeGestureHandler {
+                    x: 0px;
+                    // v0.3.10: y 72, not 64 — the fixed "NEW
+                    // QUEST" header ends at y 60, and with only
+                    // a 4px gap the scroll content's top line
+                    // sat half-clipped UNDER the header at the
+                    // focus-scroll positions in 0.3.9. A 12px
+                    // gap keeps a resting line fully clear.
+                    y: 72px;
+                    width: parent.width;
+                    // v0.3.6: 128px shorter than the sheet — the
+                    // fixed SHARE footer below owns the bottom
+                    // 128px, so SHARE QUEST is visible at EVERY
+                    // scroll position, never under the nav bar.
+                    height: parent.height - 72px - 128px;
+                    handle-swipe-down: root.sheet-content-y == 0px;
+                    property <bool> started: false;
+                    moved => {
+                        if (self.swiping) {
+                            if (!self.started) {
+                                self.started = true;
+                                root.sheet-drag-down(self.current-position.y);
+                            } else {
+                                root.sheet-drag-move(self.current-position.y);
+                            }
+                        }
+                    }
+                    swiped => {
+                        if (self.started) {
+                            root.sheet-drag-release();
+                            self.started = false;
+                        }
+                    }
+                    cancelled => {
+                        if (self.started) {
+                            root.sheet-drag-cancel();
+                            self.started = false;
+                        }
+                    }
+                    sheet-scroll := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        // Scroll state lives on the root (see the
+                        // sheet-content-y property): content-y is
+                        // bound two-way, and content-height is
+                        // reported up via `changed` (it is an `in`
+                        // property, so it cannot be bound outward).
+                        content-y <=> root.sheet-content-y;
+                        changed content-height => { root.sheet-content-height = self.content-height; }
+                        // v0.3.23 fix (found on desktop check): a raw
+                        // Flickable does NOT constrain its child's
+                        // width the way the old ScrollView did — with
+                        // no explicit width this VerticalLayout sized
+                        // to its widest child's preferred width
+                        // (~750px: the unwrapped map-credit line),
+                        // so the type pills laid out 5-across and
+                        // Shopping was a sliver and Food, Date night
+                        // and the right ends of the fields were cut
+                        // off the 480px screen and untappable. Pin
+                        // the content to the Flickable's viewport
+                        // width so everything wraps at 440px again.
+                        VerticalLayout {
+                            width: parent.width;
+                            padding: 20px;
+                            spacing: 16px;
+                    if root.room-banner != "": Text {
+                        text: root.room-banner;
+                        color: Theme.teal;
+                        font-size: 14px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    // v0.3.18: "< Leave room" moved OUT of the
+                    // scrolling form into the fixed header above
+                    // (see there) — it hid under the header at the
+                    // top scroll position in 0.3.17. The banner is
+                    // the first scroll item now.
+
+                    Text {
+                        text: "Map data (c) OpenStreetMap contributors. Tap anywhere on the map to drop a pin, or use DROP PIN HERE. Drag to move, pinch or double-tap to zoom.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    // LOCATION status (v0.3.22): this is the sheet's
+                    // read-only address line — Yaro, on his real
+                    // phone: "there could be like another address
+                    // thing in the pill itself or in the little
+                    // pop-up thingy itself but it's more like a note
+                    // ... just the address and the thing". The pinned
+                    // address shows here as a note, NOT as a second
+                    // search field: there is exactly ONE search in
+                    // the app, the top pill (see the top search
+                    // Field at the end of creator-root). The sheet
+                    // search field that lived here in 0.3.20/0.3.21
+                    // is gone, and with it the focus-scroll values
+                    // shift back by its height (label + spacing +
+                    // 52px field + spacing = 98px): sender takes
+                    // the old search value (-132px), partner -272px,
+                    // photo -412px, quest -552px, details -692px.
+                    // One search field in the app, no duplicates.
+                    SectionLabel { text: "LOCATION"; }
+                    if root.location-label != "": Text {
+                        text: "Pinned: " + root.location-label;
+                        color: Theme.teal;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if root.location-label == "": Text {
+                        text: "Search at the top or tap the map to drop a pin.";
+                        color: Theme.muted;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    SectionLabel { text: "YOUR NAME *"; }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 52px;
+                                    height: 52px;
+                                    border-radius: 12px;
+                                    background: Theme.pink;
+                                    Text {
+                                        text: root.avatar-initial;
+                                        color: Theme.text;
+                                        font-size: 24px;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Field {
+                                    placeholder: "What do we call you?";
+                                    value <=> root.sender;
+                                    missing: root.share-missing == "sender";
+                                    edited => { root.sender-edited(); }
+                                    // v0.3.6: scroll ONCE per focus —
+                                    // the 0.3.5 typing flow re-scrolled
+                                    // on every keystroke, so the partner
+                                    // field moved under the finger and
+                                    // its text landed in this field.
+                                    focus-scroll => { if (root.last-focus-field != 0) { root.last-focus-field = 0; root.sheet-content-y = -132px; } }
+                                }
+                            }
+                            SectionLabel { text: "PARTNER'S NAME *"; }
+                            Field {
+                                placeholder: "Who's the lucky player?";
+                                value <=> root.partner;
+                                missing: root.share-missing == "partner";
+                                edited => { root.share-error = ""; root.share-missing = ""; }
+                                focus-scroll => { if (root.last-focus-field != 1) { root.last-focus-field = 1; root.sheet-content-y = -272px; } }
+                            }
+                            // Photo card: the path field, integrated and
+                            // clean, with the honest gallery note.
+                            Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    SectionLabel { text: "YOUR PROFILE PIC - OPTIONAL"; }
+                                    Field {
+                                        placeholder: "Photo path, optional";
+                                        value <=> root.photo-path;
+                                        edited => { root.share-error = ""; root.share-missing = ""; }
+                                        focus-scroll => { if (root.last-focus-field != 2) { root.last-focus-field = 2; root.sheet-content-y = -412px; } }
+                                    }
+                                    QButton {
+                                        label: "CHOOSE PHOTO";
+                                        primary: false;
+                                        clicked => { root.pick-photo(); }
+                                    }
+                                    Text {
+                                        text: "The photo stays on this device. Native gallery picking arrives in the next update.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            SectionLabel { text: "QUEST *"; }
+                            Field {
+                                placeholder: "What needs doing?";
+                                value <=> root.quest-title;
+                                missing: root.share-missing == "title";
+                                edited => { root.share-error = ""; root.share-missing = ""; }
+                                focus-scroll => { if (root.last-focus-field != 3) { root.last-focus-field = 3; root.sheet-content-y = -552px; } }
+                            }
+
+                            SectionLabel { text: "QUEST IDEAS"; }
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                alignment: start;
+                                spacing: 8px;
+                                for label[i] in root.preset-labels: Pill {
+                                    label: label;
+                                    pill-width: root.preset-widths[i];
+                                    selected: root.selected-preset == i;
+                                    // v0.3.12: a preset tap also blurs
+                                    // the field (like a map tap does), so
+                                    // the keyboard dismisses instead of
+                                    // staying up after the tap — and the
+                                    // focus-scroll guard resets, so the
+                                    // next field tap scrolls to it once.
+                                    clicked => { creator-focus.focus(); root.last-focus-field = -1; root.apply-preset(i); }
+                                }
+                            }
+
+                            SectionLabel { text: "QUEST DETAILS"; }
+                            Rectangle {
+                                height: 88px;
+                                border-radius: 12px;
+                                background: Theme.field;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                // Hint first (under the input) and hidden
+                                // on focus, same fix as Field in v0.2.2.
+                                Text {
+                                    x: 14px;
+                                    y: 8px;
+                                    width: parent.width - 28px;
+                                    height: parent.height - 16px;
+                                    text: "Any specifics? (flowers, coffee order, address...)";
+                                    color: Theme.muted;
+                                    font-size: 16px;
+                                    wrap: word-wrap;
+                                    visible: root.quest-details == "" && !details-input.has-focus;
+                                }
+                                details-input := TextInput {
+                                    x: 14px;
+                                    y: 8px;
+                                    width: parent.width - 28px;
+                                    height: parent.height - 16px;
+                                    text <=> root.quest-details;
+                                    color: Theme.text;
+                                    font-size: 16px;
+                                    wrap: word-wrap;
+                                    // v0.3.2: the native cursor handle
+                                    // is disabled by the vendored
+                                    // backend patch — this colour only
+                                    // tints the in-field selection now.
+                                    selection-background-color: Theme.pink;
+                                    selection-foreground-color: #ffffff;
+                                    // v0.3.6: editing clears a stale
+                                    // share error, like the Field
+                                    // edited handlers above.
+                                    edited => { root.share-error = ""; root.share-missing = ""; }
+                                    // v0.3.10: scroll on FOCUS GAIN,
+                                    // never on cursor movement — same
+                                    // fix as Field above. The old
+                                    // cursor position changed trigger
+                                    // fired on the first keystroke
+                                    // (tapping an empty input puts
+                                    // the cursor at 0, where it
+                                    // already was, so no event fires
+                                    // on focus) and jumped the sheet
+                                    // WHILE TYPING — the 0.3.9
+                                    // regression. A preset tap fills
+                                    // the details text without
+                                    // focusing, so it still never
+                                    // scrolls (v0.3.3 fix, kept).
+                                    changed has-focus => { if (details-input.has-focus && root.last-focus-field != 4) { root.last-focus-field = 4; root.sheet-content-y = -692px; } }
+                                }
+                            }
+
+                            SectionLabel { text: "TYPE"; }
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                alignment: start;
+                                spacing: 8px;
+                                for label[i] in root.type-labels: Pill {
+                                    label: label;
+                                    pill-width: root.type-widths[i];
+                                    icon-kind: i;
+                                    // v0.3.23: each type's own colour
+                                    // (see root.type-colors).
+                                    icon-color: root.type-colors[i];
+                                    selected: root.quest-type == i;
+                                    clicked => { root.quest-type = i; }
+                                }
+                            }
+
+                            SectionLabel { text: "REWARD"; }
+                            FlexboxLayout {
+                                flex-direction: row;
+                                flex-wrap: wrap;
+                                alignment: start;
+                                spacing: 8px;
+                                Pill {
+                                    label: "";
+                                    pill-width: root.reward-widths[0];
+                                    hearts: 1;
+                                    selected: root.reward == 0;
+                                    clicked => { root.reward = 0; }
+                                }
+                                Pill {
+                                    label: "";
+                                    pill-width: root.reward-widths[1];
+                                    hearts: 2;
+                                    selected: root.reward == 1;
+                                    clicked => { root.reward = 1; }
+                                }
+                                Pill {
+                                    label: "";
+                                    pill-width: root.reward-widths[2];
+                                    hearts: 3;
+                                    selected: root.reward == 2;
+                                    clicked => { root.reward = 2; }
+                                }
+                            }
+
+                    
+                            // Progress card (v0.2.1): quests sent vs done
+                            // and hearts earned, with a pink progress bar.
+                            Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+                                    SectionLabel { text: "PROGRESS"; }
+                                    Text {
+                                        text: root.progress-text;
+                                        color: Theme.text;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        height: 10px;
+                                        border-radius: 5px;
+                                        background: Theme.border;
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width * root.progress-fraction;
+                                            height: parent.height;
+                                            border-radius: 5px;
+                                            background: @linear-gradient(90deg, Theme.pink, Theme.pink-soft);
+                                        }
+                                    }
+                                    Text {
+                                        text: "Mark a quest done when it is finished to earn its hearts.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "SENT QUESTS";
+                                color: Theme.text;
+                                font-size: 18px;
+                                font-weight: 800;
+                            }
+                            if root.sent-count == 0: Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+                                    alignment: center;
+                                    // The gift mark is centred in a full-width
+                                    // wrapper: a fixed-width item in a
+                                    // VerticalLayout left-aligns instead.
+                                    Rectangle {
+                                        height: 48px;
+                                        GiftMark {
+                                            x: (parent.width - 48px) / 2;
+                                            box-size: 48px;
+                                        }
+                                    }
+                                    Text {
+                                        text: "No quests sent yet.";
+                                        color: Theme.text;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Share your first quest and it will show up here. Try a quest idea above - Flowers, Coffee, or a date night.";
+                                        color: Theme.muted;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                            for q in root.sent-quests: Rectangle {
+                                border-radius: 14px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                // Pink accent bar on the left edge.
+                                Rectangle {
+                                    x: 0px;
+                                    y: 10px;
+                                    width: 4px;
+                                    height: parent.height - 20px;
+                                    border-radius: 2px;
+                                    background: q.done ? Theme.teal : Theme.pink;
+                                }
+                                VerticalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 14px;
+                                    padding-top: 14px;
+                                    padding-bottom: 14px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: q.title;
+                                        color: Theme.text;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+                                    // v0.3.1: the description, visible on
+                                    // the card at last — a quest's "what
+                                    // to do" was saved but never shown.
+                                    if q.details != "": Text {
+                                        text: q.details;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: q.meta;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    // Hearts + badge in a fixed-height row,
+                                    // hearts vertically centred against the badge.
+                                    Rectangle {
+                                        height: 28px;
+                                        // v0.3.23: reward tier colours
+                                        // (see Pill) — 1 light pink, 2
+                                        // brand pink, 3 deep rose.
+                                        if q.hearts >= 1: HeartIcon { x: 0px; y: 6px; heart-size: 16px; heart-color: q.hearts == 1 ? #ff8fb8 : q.hearts == 2 ? Theme.pink : #c2185b; }
+                                        if q.hearts >= 2: HeartIcon { x: 22px; y: 6px; heart-size: 16px; heart-color: q.hearts == 1 ? #ff8fb8 : q.hearts == 2 ? Theme.pink : #c2185b; }
+                                        if q.hearts >= 3: HeartIcon { x: 44px; y: 6px; heart-size: 16px; heart-color: q.hearts == 1 ? #ff8fb8 : q.hearts == 2 ? Theme.pink : #c2185b; }
+                                        Rectangle {
+                                            x: q.hearts * 22px + 8px;
+                                            y: 0px;
+                                            width: 64px;
+                                            height: 28px;
+                                            border-radius: 14px;
+                                            background: q.done ? Theme.teal : Theme.pink;
+                                            Text {
+                                                text: q.done ? "DONE" : "SENT";
+                                                color: #0b0f1a;
+                                                font-size: 12px;
+                                                font-weight: 800;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        // v0.3.11: `pressed`, not
+                                        // `clicked` — Done did nothing
+                                        // on 4 taps in the 0.3.10 Ramus
+                                        // test (see ActionButton.pressed).
+                                        ActionButton {
+                                            label: q.done ? "Undo" : "Done";
+                                            btn-width: 84px;
+                                            primary: q.done;
+                                            pressed => { root.toggle-done(q.id); }
+                                        }
+                                        ActionButton {
+                                            label: "Copy link";
+                                            btn-width: 104px;
+                                            pressed => { root.copy-link(q.id); }
+                                        }
+                                        ActionButton {
+                                            label: "Delete";
+                                            btn-width: 80px;
+                                            pressed => { root.delete-quest(q.id); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // v0.3.6: SHARE QUEST lives in the FIXED
+                            // footer below the ScrollView now, not
+                            // here — in 0.3.5 it sat at max scroll
+                            // partly under the Android nav bar (a tap
+                            // at y=0.95 did nothing), and the generic
+                            // error under it stayed stale. The footer
+                            // keeps it visible at every scroll
+                            // position, above the nav-bar safe area.
+
+                            if root.share-link != "": Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "QUEST SHARED";
+                                        color: Theme.text;
+                                        font-size: 18px;
+                                        font-weight: 800;
+                                    }
+                                    SectionLabel { text: "QUEST LINK"; }
+                                    // v0.3.23: a PROPER field (see
+                                    // LinkField) — scrollable through
+                                    // the whole link, selectable,
+                                    // copyable from the field itself.
+                                    // The old read-only Field baked
+                                    // the link in as static text and
+                                    // it read as frozen. Copy link
+                                    // copies the ENTIRE link to the
+                                    // real clipboard (bridge.rs).
+                                    LinkField {
+                                        text: root.share-link;
+                                        text-width: root.share-link-width;
+                                        wrap-text: true;
+                                        text-lines: root.share-link-lines;
+                                    }
+                                    ActionButton {
+                                        label: "Copy link";
+                                        btn-width: 120px;
+                                        pressed => { root.copy-link(""); }
+                                    }
+                                    Text {
+                                        text: "The whole link is shown above - tap Copy link, then send it to your partner.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    SectionLabel { text: "PAIRING CODE"; }
+                                    LinkField {
+                                        text: root.share-code;
+                                        text-width: root.share-code-width;
+                                    }
+                                    ActionButton {
+                                        label: "Copy code";
+                                        btn-width: 120px;
+                                        pressed => { root.copy-code(); }
+                                    }
+                                    Text {
+                                        text: "Save this code - it reopens the room on this device.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                                        Text {
+                        text: "Created by RaggedyBlueBox";
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    // Bottom spacer (v0.3.6: 24px — SHARE QUEST no
+                    // longer lives in the scroll content, so the old
+                    // 260px spacer that pushed it clear of the nav
+                    // bar is gone; the fixed footer below owns that
+                    // safe area instead. 24px just clears the credit
+                    // from the footer's top edge at max scroll.
+                    Rectangle { height: 24px; }
+                        }
+                    }
+                }
+            // v0.3.23: the ScrollView's scrollbar is gone with
+            // the ScrollView (raw Flickable now) — this thin
+            // thumb replaces it, so the user can still see
+            // there is more content and where they are in it.
+            // A plain Rectangle: it never intercepts pointer
+            // events, so it cannot eat taps or drags.
+            if root.sheet-expanded && root.sheet-content-height > (parent.height - 72px - 128px): Rectangle {
+                x: parent.width - 8px;
+                width: 4px;
+                property <length> viewport-h: parent.height - 72px - 128px;
+                property <length> thumb-h: self.viewport-h * self.viewport-h / root.sheet-content-height;
+                height: self.thumb-h;
+                y: 72px + (-root.sheet-content-y) / (root.sheet-content-height - self.viewport-h) * (self.viewport-h - self.thumb-h);
+                border-radius: 2px;
+                background: Theme.border;
+            }
+            // ---- top fade over the scroll viewport (v0.3.11, v0.3.12: 20px -> 28px, v0.3.13: 28px -> 40px, v0.3.14: 40px -> 56px) ----
+            // A row straddling the ScrollView's top edge gets cut
+            // mid-glyph by the viewport clip — Ramus 0.3.10 caught
+            // a TYPE pill row half-clipped under the NEW QUEST
+            // header at a mid-scroll position, and the resting
+            // focus-scroll values were tuned on a 480px desktop
+            // while the phone is ~393 logical px wide, so pill
+            // rows wrap differently there and a row can rest on
+            // the boundary anyway. A 56px fade from the sheet
+            // background to transparent at the viewport top makes
+            // any straddling row read as fading out (the usual
+            // Apple Maps pattern) instead of a hard cut — the
+            // 0.3.13 40px fade still let the sent-card title /
+            // name row half-clip at mid-scroll in the 0.3.13
+            // Ramus test, so the fade is taller again. It
+            // softens the cut; it cannot eliminate mid-element
+            // clipping entirely, which is inherent to scrolling.
+            // It is a plain Rectangle with no TouchArea, so it
+            // cannot eat taps on the top row — plain Rectangles
+            // never intercept pointer events in Slint. Declared
+            // after the ScrollView so it paints above the
+            // content, at the ScrollView's own y72, below the
+            // header (ends y60) so it never covers NEW QUEST.
+            if root.sheet-expanded: Rectangle {
+                x: 0px;
+                y: 72px;
+                width: parent.width;
+                height: 56px;
+                background: @linear-gradient(180deg, Theme.bg, #00000000);
+            }
+            // ---- fixed SHARE footer (v0.3.6) ----
+            // SHARE QUEST + its error + the hint live here, in a
+            // fixed footer at the bottom of the EXPANDED sheet,
+            // above the nav-bar safe area — visible at EVERY
+            // scroll position, never under the nav bar. In 0.3.5
+            // SHARE was the last item of the scrolling form: at
+            // max scroll it sat partly under the nav bar and the
+            // first tap at y=0.95 did nothing. The footer is
+            // declared after the ScrollView so it paints above it,
+            // and after the dead-space TouchArea so its button
+            // still gets its own taps.
+            if root.sheet-expanded: Rectangle {
+                x: 0px;
+                y: parent.height - 128px;
+                width: parent.width;
+                height: 128px;
+                background: Theme.bg;
+                // 1px divider from the scrolling form above.
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+                VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 4px;
+                    QButton {
+                        label: "SHARE QUEST";
+                        primary: true;
+                        clicked => { root.share-quest(); }
+                    }
+                    if root.share-error != "": Text {
+                        text: root.share-error;
+                        color: #ff7aa8;
+                        font-size: 14px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    // v0.3.7: after a successful share the static
+                    // hint reads like a persistent warning, so it
+                    // swaps for a success line until the next
+                    // quest starts (Rust resets
+                    // share-just-succeeded on any edit / preset /
+                    // pin / leave-room / new-quest).
+                    if root.share-just-succeeded: Text {
+                        text: "Quest saved - send the link to your partner.";
+                        color: Theme.pink-soft;
+                        font-size: 13px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if !root.share-just-succeeded: Text {
+                        text: "Sharing needs a name, a partner, a quest, and a pin on the map.";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+            }
+            // ---- top search pill (v0.3.22: a REAL Field again — single search) ----
+            // Yaro, on his real phone: "Why are there two
+            // searches for a place? One up top and one inside
+            // the little pop-up thingy. ... the search should
+            // only be up at the very top". So the pill is a real
+            // TextInput again — the ONLY search in the app — and
+            // the sheet search field is gone (see the LOCATION
+            // comment in the sheet: the pinned address shows
+            // there as a read-only note now).
+            // Why a real TextInput can work now, after it failed
+            // in 0.3.8-0.3.19: those failures may have been the
+            // status-bar dead zone all along, not a TextInput
+            // bug. In 0.3.14 the centre tap at norm 0.072
+            // (physical ~116px) WORKED, right at the ~117px
+            // live/dead boundary, while top-edge taps at
+            // physical 81px were dead — and every version since
+            // tested the TextInput at the OLD y32 position,
+            // inside the dead zone. The pill now sits at
+            // root.pill-y, 12px below the live safe-area inset
+            // (physical 137+ on the Ramus device, y~81..133
+            // logical), and the 0.3.20/0.3.21 pill TouchArea
+            // already proves taps at 121px+ reach the app — so
+            // a real TextInput there should gain focus. The
+            // focus ring is the arbiter, as ever: pink 2px
+            // border = focus landed, dark border + placeholder
+            // = it never did. If it still fails on device
+            // despite being below the dead zone, that is a real
+            // result to report — do NOT silently put a second
+            // search field back in the sheet.
+            // Ancestry (the 0.3.14 lesson): the Field is a
+            // DIRECT child of creator-root (focus-on-click:
+            // false), NOT of creator-focus — the 0.3.19
+            // placement inside creator-focus never gained focus
+            // on the device, while the 0.3.14 placement out here
+            // typed at centre. It is declared AFTER creator-focus
+            // closes, so it paints above the map and the sheet.
+            // No focus-scroll override: the Field default is a
+            // no-op, so typing at the top never scrolls the
+            // sheet (the sheet fields each scroll to their own
+            // value; the top field has no sheet position).
+            // No TouchArea inside or over the Field (0.3.13 /
+            // 0.3.14 lesson): the TextInput spans the whole pill
+            // and every tap must reach it directly, so its own
+            // Released handler runs the Android IME path.
+            // On wide screens it stops at the side panel's
+            // edge, like the old bar did.
+            top-search := Field {
+                x: 16px;
+                y: root.pill-y;
+                // v0.3.25: 64px narrower — the three-dots menu
+                // button (52px + 12px gap) sits in the corner
+                // beside the pill.
+                width: root.wide ? parent.width - 440px - 96px : parent.width - 96px;
+                corner-radius: 26px;
+                placeholder: "Search for a place...";
+                value <=> root.location-query;
+                focus-ring: true;
+                edited => { root.location-typed(); }
+                accepted => { root.search-places(); }
+                focus-changed(f) => { root.search-focus-changed(f); }
+            }
+            // Suggestions dropdown, under the top pill (v0.3.22:
+            // back from the sheet, where it lived in 0.3.20 /
+            // 0.3.21 under the sheet search field). Same panel,
+            // same rows, same pin-on-tap — now it floats under
+            // the field it belongs to, at pill-y + 60px (pill
+            // 52px + 8px gap), declared after creator-focus so
+            // it paints above the map and the sheet. 26px radius
+            // to match the pill, clip so rows never poke square
+            // corners out. A map tap hides it (see the map
+            // TouchArea) and a suggestion tap blurs the field
+            // (dismissing the keyboard) before picking.
+            if root.show-suggestions: Rectangle {
+                x: 16px;
+                y: root.pill-y + 60px;
+                width: root.wide ? parent.width - 440px - 96px : parent.width - 96px;
+                border-radius: 26px;
+                clip: true;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    for s[i] in root.search-suggestions: Rectangle {
+                        height: 56px;
+                        border-radius: 16px;
+                        background: st.pressed ? #1d2537 : Theme.surface;
+                        st := TouchArea {
+                            clicked => { creator-focus.focus(); root.pick-suggestion(i); }
+                        }
+                        Text {
+                            x: 12px;
+                            y: 0px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            text: s;
+                            color: Theme.text;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            // ---- v0.3.25 three-dots menu button + menu ----
+            // Yaro: "a three dots button in the corner where
+            // the search pill is... click on it and it's like
+            // the other button from the home screen". The menu
+            // holds COMING BACK (the rejoin flow, unchanged)
+            // plus the credit + version that used to live on
+            // the start screen. Dots are drawn shapes, not a
+            // glyph (no tofu risk). Declared after the pill and
+            // dropdown so it paints above the map and sheet.
+            Rectangle {
+                x: root.wide ? parent.width - 508px : parent.width - 68px;
+                y: root.pill-y;
+                width: 52px;
+                height: 52px;
+                border-radius: 26px;
+                background: dots-touch.pressed ? #1d2537 : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                for i in 3: Rectangle {
+                    x: parent.width / 2 - 3px;
+                    y: 14px + i * 9px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.text;
+                }
+                dots-touch := TouchArea {
+                    clicked => { root.menu-open = !root.menu-open; }
+                }
+            }
+            if root.menu-open: Rectangle {
+                x: root.wide ? parent.width - 696px : parent.width - 256px;
+                y: root.pill-y + 60px;
+                width: 240px;
+                height: 232px;
+                border-radius: 20px;
+                clip: true;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    Rectangle {
+                        height: 52px;
+                        border-radius: 14px;
+                        background: menu-back-touch.pressed ? #1d2537 : Theme.surface;
+                        menu-back-touch := TouchArea {
+                            clicked => {
+                                root.menu-open = false;
+                                root.coming-back();
+                            }
+                        }
+                        Text {
+                            x: 14px;
+                            y: 0px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: "COMING BACK";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.border; }
+                    Text {
+                        text: "Created by RaggedyBlueBox";
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Quest Drop v" + root.app-version;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Unofficial fan-made app. Not affiliated with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Map data (c) OpenStreetMap contributors.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+            // ---- v0.3.22: the top search pill is a real Field
+            // again (see the note at the pill itself, above) —
+            // the single search in the app, at root.pill-y. The
+            // 0.3.20/0.3.21 tap-target pill and its sheet search
+            // field are gone. v0.3.21: the scrim below now
+            // covers the whole live safe-area inset, and the
+            // pill starts 12px below it (see the pill-y
+            // property) — the old "scrim ends where the pill
+            // starts (y32)" assumed a 32px status bar, but the
+            // Ramus device's is ~69 logical px tall.
+            // ---- status-bar scrim, top of the map (v0.3.8, stronger in v0.3.9) ----
+            // The top bar is GONE — user: "remove the top thingy
+            // entirely, it's useless". No + / - buttons, no
+            // "Zoom N" label, no hint, no bar; the map goes
+            // edge-to-edge to the top of the screen. What stays
+            // is this scrim ONLY behind the Android status bar,
+            // so the white status-bar clock stays readable over
+            // light map areas (a known minor issue in 0.3.7 —
+            // the old opaque bar used to give the clock a dark
+            // background). v0.3.9: the 0.3.8 scrim was a single
+            // 56px gradient from 45% black to transparent, and
+            // the 0.3.8 Ramus test found the white clock
+            // INVISIBLE over light map tiles — and the desktop
+            // check found the real cause: the 0.3.8 colour was
+            // written Android-style #AARRGGBB (alpha first), but
+            // Slint hex colours are #RRGGBBAA (alpha LAST), so
+            // that value parsed as fully TRANSPARENT dark red —
+            // the scrim never rendered at all, in any version.
+            // The scrim is now a solid 90% black band
+            // (#000000E6, alpha last) over the status bar's own
+            // inset: ~8:1 contrast for the clock. v0.3.21: its
+            // height is max(32px, safe-area-insets.top), not a
+            // hardcoded 32px — on the Ramus device the status
+            // bar is ~69 logical px tall (clock/icons measured
+            // at physical y46-56), so a 32px band left the
+            // bottom half of the bar unscrimmed; the band now
+            // covers the whole inset on every device, and the
+            // pill starts 12px below it.
+            // 24px fade BELOW the band is DELETED. It overlapped
+            // the search pill's top half (pill y28..80, fade
+            // y32..56) and was the only element whose span
+            // matched the dead zone: Ramus 0.3.11 (session
+            // 0af71aab) found the top ~15px of the pill dead a
+            // FOURTH time — a tap at logical ~46 (inside the
+            // fade, ~18px inside the pill) did nothing while a
+            // centre tap at ~66 worked. Geometry was ruled out
+            // (pill, TextInput and hit rect all measured, bar
+            // moved up 12px changed nothing, desktop focuses
+            // at every y), and per Slint semantics a plain
+            // Rectangle cannot eat taps — but four geometry-only
+            // fixes changed nothing, so the overlap is removed
+            // structurally instead of argued away: the scrim
+            // now ends exactly where the pill starts (y32), and
+            // nothing sits over the pill at all. If the top edge
+            // is STILL dead after this, the cause is definitively
+            // in Android touch delivery / tap injection, and the
+            // next step is backend instrumentation, not more UI
+            // geometry. v0.3.21: it WAS still dead — and the
+            // cause turned out to be exactly that: the Android
+            // status-bar touch region (logical y0..~70 on the
+            // Ramus device, whose status bar is ~69 logical px
+            // tall). The pill now sits 12px below the live
+            // safe-area inset instead of at y32, and the scrim
+            // covers the whole inset (see the pill-y property).
+            // It is still NOT a bar: no border, no
+            // radius, no text, no buttons, and it has no
+            // TouchArea, so map taps at the top of the screen
+            // still reach the map TouchArea underneath it. On
+            // wide screens it stops at the side panel's edge.
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: root.wide ? parent.width - 440px : parent.width;
+                height: max(32px, root.safe-area-insets.top);
+                background: #000000E6;
+            }
+    }
+    // Toast overlay at the top (v0.3.0): it used to sit at the
+    // bottom of the layout and cover the "Created by RaggedyBlueBox"
+    // credit while visible (0.2.3 note). Now it floats at the top of
+    // the screen, above the map and the sheet, and never covers the
+    // credit. Taller and wrapped so long messages are not clipped.
+    // v0.3.8: y is 104px on the creator screen — the top bar is
+    // gone, but the top search bar sits below the status bar
+    // (52px tall), so the toast anchors below IT, clear of the
+    // clock and the search bar. It used to sit at 168px, below
+    // the old 56px + 84px bar. v0.3.11: on the start / rejoin
+    // screens the toast sat at the SAME y104 and overlapped the
+    // "Write the mission, drop a pin, and share it." tagline
+    // under the 120px header (Ramus 0.3.10) — so off the
+    // creator screen it sits at y140, below the header + accent
+    // bar instead. v0.3.21: the creator anchor follows the pill
+    // (pill-y + 72px = pill bottom + 20px), because the pill now
+    // sits 12px below the live safe-area inset — a hardcoded
+    // y104 would overlap the pill on a tall-status-bar device
+    // (pill at y~81..133 on Ramus). On desktop the pill is
+    // still at y32, so the toast is still at y104 there.
+    if root.toast != "": Rectangle {
+        x: 16px;
+        y: root.screen == 2 ? root.pill-y + 72px : 140px;
+        width: parent.width - 32px;
+        height: 64px;
+        border-radius: 16px;
+        background: #222838;
+        border-width: 1px;
+        border-color: Theme.border;
+        Text {
+            x: 16px;
+            y: 0px;
+            width: parent.width - 32px;
+            height: parent.height;
+            text: root.toast;
+            color: Theme.text;
+            font-size: 14px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+    }
+}

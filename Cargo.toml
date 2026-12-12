@@ -1,0 +1,89 @@
+# Quest Drop — native Rust Android app (v0.3.0, Slint)
+# Copyright (c) 2026 RaggedyBlueBox
+# SPDX-License-Identifier: MIT
+#
+# Original code only. Unofficial fan-made app, not affiliated with,
+# endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.
+# No WebView, no HTML, no CSS, no Dioxus, no Tauri.
+
+[patch.crates-io]
+# v0.3.2: Slint 1.19.1's Android cursor handle is a Java PopupWindow
+# that Slint never re-hides/re-positions after scroll/focus loss,
+# so it floats at stale coordinates (white top-left teardrop +
+# pink handle at wrong places in the 0.3.0/0.3.1 Ramus tests).
+# The vendored copy forces show_cursor_handles=false at both
+# set_imm_data call sites, so the native handle never appears;
+# Slint still draws its own in-field caret and the keyboard still
+# works. See vendor/i-slint-backend-android-activity/QUEST-DROP-PATCH.md.
+# The vendored crate keeps its original Slint licences (LICENSES/).
+i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-activity" }
+
+[package]
+name = "gta-missions"
+version = "0.3.26"
+edition = "2021"
+authors = ["RaggedyBlueBox"]
+license = "MIT"
+description = "Clean-room native Rust Android app that turns everyday errands into game-style missions. Slint UI, no WebView. Original code and assets only — an unofficial fan-made app, not affiliated with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive."
+repository = "https://github.com/RaggedyBlueBox/gta-missions"
+
+[lib]
+name = "gta_missions"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gta-missions"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+rand = "0.9"
+# Native UI: Slint with the Android backend (android-activity 0.6).
+# Default features bring the FemtoVG/OpenGL renderer — no Skia, so
+# no NDK r30 requirement. On desktop the winit backend is used.
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# v0.3.12: the app registers the BACK fallback
+# (i_slint_backend_android_activity::set_back_fallback) in
+# bridge.rs. The vendored crate is Android-only
+# (#![cfg(target_os = "android")]), so the direct dependency
+# is Android-only too; desktop builds never see it. Slint
+# already depends on the same vendored copy via
+# [patch.crates-io] above, so this adds no new code.
+[target.'cfg(target_os = "android")'.dependencies]
+i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-activity" }
+# v0.3.23: real clipboard copy — ClipboardManager via JNI on the
+# native activity (ndk-context is initialized by android-activity
+# at startup). Android-only; desktop uses OS clipboard tools.
+jni = "0.22"
+ndk-context = "0.1"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[package.metadata.android]
+package = "com.raggedybluebox.gtamissions"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "Quest Drop"
+
+[[package.metadata.android.application.activity]]
+name = "com.raggedybluebox.gtamissions.QuestDropActivity"
+config_changes = "orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|density|layoutDirection"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

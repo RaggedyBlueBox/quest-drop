@@ -1,0 +1,15 @@
+Inter font — bundled in Quest Drop
+==================================
+File: Inter.ttf (variable font, opsz/wght axes)
+Source: https://github.com/google/fonts — ofl/inter/Inter[opsz,wght].ttf
+Author: Rasmus Andersson and Inter contributors
+License: SIL Open Font License 1.1 (OFL-1.1)
+  https://openfontlicense.org/ — free to use, modify, and
+  redistribute, including in this MIT-licensed app, provided
+  the font is not sold on its own and the license travels with it.
+  This file is that notice. The full OFL text is at
+  https://scripts.sil.org/OFL
+
+Quest Drop uses Inter as its bundled UI font (imported in
+ui/app.slint) so headings and body text render the same on
+every device, instead of relying on the device default font.

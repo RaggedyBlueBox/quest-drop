@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quest Drop theme colours — match assets/main.css. Copyright (c) 2026 RaggedyBlueBox, MIT. -->
+<resources>
+    <color name="colorPrimary">#FF2E7E</color>
+    <color name="colorPrimaryDark">#0B0F1A</color>
+    <color name="colorAccent">#FF2E7E</color>
+    <color name="splashBackground">#0B0F1A</color>
+</resources>

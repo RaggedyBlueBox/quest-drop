@@ -1,0 +1,20 @@
+# Dioxus.toml — Quest Drop (com.raggedybluebox.gtamissions)
+# Dioxus 0.7 bundle config. See https://dioxuslabs.com/learn/0.7/tutorial/bundle/
+[application]
+name = "Quest Drop"
+# Version 0.1.2 (version code 3) — see Cargo.toml.
+# The Rust package name is gta-missions; the user-facing app name is Quest Drop.
+
+[bundle]
+identifier = "com.raggedybluebox.gtamissions"
+publisher = "RaggedyBlueBox"
+
+[android]
+# Matches the task spec: minSdk 26, targetSdk 35.
+min_sdk = 26
+target_sdk = 35
+# Foldables / tablets: the generated activity must stay resizeable and
+# must not be recreated on fold/unfold. The custom manifest in
+# android/app/src/main/AndroidManifest.xml carries the full
+# configChanges + resizeableActivity + supports-screens declarations;
+# dx merges it into the generated manifest on bundle.

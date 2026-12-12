@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quest Drop v0.3.26 — native Slint manifest. Copyright (c) 2026 RaggedyBlueBox, MIT.
+     QuestDropActivity extends NativeActivity and stores the latest
+     intent (share-link VIEW intents included) for the Rust side.
+     The Rust cdylib libgta_missions.so exports
+     ANativeActivity_onCreate via the android-activity crate. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.raggedybluebox.gtamissions">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+
+    <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+
+    <supports-screens
+        android:smallScreens="true"
+        android:normalScreens="true"
+        android:largeScreens="true"
+        android:xlargeScreens="true"
+        android:resizeable="true"
+        android:anyDensity="true" />
+
+    <application
+        android:hasCode="true"
+        android:icon="@mipmap/ic_launcher"
+        android:extractNativeLibs="true"
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+        <activity
+            android:name="com.raggedybluebox.gtamissions.QuestDropActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:label="@string/app_name"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|density|layoutDirection"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="gta_missions" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Share links: questdrop://r#payload routes straight
+                 to the app (the hosted page button, and links
+                 copied from v0.3.25); https://questdrop.app/r#payload
+                 stays for links copied from older versions. The
+                 copied link since v0.3.26 is the hosted https page. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="questdrop" android:host="r" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="questdrop.app" android:pathPrefix="/r" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

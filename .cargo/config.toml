@@ -1,0 +1,16 @@
+# Quest Drop — Android linker flags.
+# Dioxus/wry on Android dlsym()s `main` out of libmain.so (see
+# dioxus-desktop 0.7.10 src/mobile.rs: root() panics "Failed to find
+# main symbol" if it is not in the dynamic symbol table). A plain
+# `cargo build --target *-linux-android` produces a PIE executable
+# whose `main` is NOT dynamically exported, so the app dies on launch.
+# dx passes `-Wl,--export-dynamic` itself; these flags make a plain
+# cargo build produce a launchable libmain.so too. Do not remove them.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--export-dynamic", "-C", "link-arg=-landroid", "-C", "link-arg=-lOpenSLES", "-C", "link-arg=-lc++abi"]
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,--export-dynamic", "-C", "link-arg=-landroid", "-C", "link-arg=-lOpenSLES", "-C", "link-arg=-lc++abi"]
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--export-dynamic", "-C", "link-arg=-landroid", "-C", "link-arg=-lOpenSLES", "-C", "link-arg=-lc++abi"]
+[target.i686-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--export-dynamic", "-C", "link-arg=-landroid", "-C", "link-arg=-lOpenSLES", "-C", "link-arg=-lc++abi"]

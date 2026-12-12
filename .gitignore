@@ -1,0 +1,14 @@
+/target
+/target/
+quest-drop-data/
+*.apk
+*.aab
+*.keystore
+*.jks
+.env
+.env.*
+# Local test screenshots — not part of the published source
+/test-*.jpg
+/test-*.png
+/desktop-*.png
+/desktop-*.jpg

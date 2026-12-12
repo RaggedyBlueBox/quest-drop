@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quest Drop theme — dark cinematic splash background, no default light Android styling. Copyright (c) 2026 RaggedyBlueBox, MIT. -->
+<!-- Native Slint app (v0.2.0): platform Material theme, no AppCompat.
+     The old Dioxus build got Theme.AppCompat via the dx-bundled
+     AndroidX libraries; this build has no AndroidX at all, so the
+     theme must come from the framework only. -->
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/splashBackground</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

@@ -1,0 +1,144 @@
+// Quest Drop — clean-room Rust Android app
+// Copyright (c) 2026 RaggedyBlueBox
+// SPDX-License-Identifier: MIT
+//
+// Pairing codes and rooms. v0.2.2 format: `DROP-AAAA-AAAA-AAAA`
+// ("DROP-" + 3 groups of 4 uppercase letters/digits, dash-separated).
+// This is Quest Drop's OWN code format — it is deliberately different
+// from the website that inspired the app, and it is NOT cross-compatible
+// with it: a website code will not open a Quest Drop room, and a Quest
+// Drop code will not open a website room. The code is the room key:
+// no account, no server.
+
+use rand::seq::IndexedRandom;
+
+use crate::models::Room;
+
+/// Characters used in codes. I, O, 0 and 1 are left out so a code
+/// read aloud or retyped by hand is unambiguous.
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// The prefix of every Quest Drop pairing code.
+pub const CODE_PREFIX: &str = "DROP";
+
+/// Generate a fresh pairing code, e.g. `DROP-7K2Q-9XM4-3AB8`.
+pub fn generate_pairing_code() -> String {
+    let mut rng = rand::rng();
+    let mut groups = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let group: String = (0..4)
+            .map(|_| *CODE_ALPHABET.choose(&mut rng).expect("non-empty alphabet") as char)
+            .collect();
+        groups.push(group);
+    }
+    format!("{CODE_PREFIX}-{}", groups.join("-"))
+}
+
+/// Normalise user input: uppercase, trim, collapse spaces to dashes.
+pub fn normalize_pairing_code(input: &str) -> String {
+    input.trim().to_uppercase().replace(' ', "-")
+}
+
+/// Format a raw 12-character body as `DROP-AAAA-AAAA-AAAA`.
+/// Returns None if the body is not exactly 12 code characters.
+pub fn format_pairing_code(body: &str) -> Option<String> {
+    let body: String = body
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if body.len() != 12 || !body.bytes().all(|b| CODE_ALPHABET.contains(&b)) {
+        return None;
+    }
+    let groups: Vec<&str> = (0..3).map(|i| &body[i * 4..i * 4 + 4]).collect();
+    Some(format!("{CODE_PREFIX}-{}", groups.join("-")))
+}
+
+/// True when `input` is a well-formed Quest Drop pairing code.
+/// Website-style codes (e.g. `QD-...`) are NOT valid here — this
+/// app is its own thing, not cross-compatible with the website.
+pub fn is_valid_pairing_code(input: &str) -> bool {
+    let code = normalize_pairing_code(input);
+    let parts: Vec<&str> = code.split('-').collect();
+    parts.len() == 4
+        && parts[0] == CODE_PREFIX
+        && parts[1..].iter().all(|g| {
+            g.len() == 4 && g.bytes().all(|b| CODE_ALPHABET.contains(&b))
+        })
+}
+
+/// Create a new room for a sender + partner pair.
+pub fn create_room(sender_name: &str, partner_name: &str) -> Room {
+    Room::new(
+        generate_pairing_code(),
+        sender_name.trim().to_string(),
+        partner_name.trim().to_string(),
+    )
+}
+
+/// Rejoin check: a code is usable when it is well-formed. The actual
+/// room data is then loaded from local storage by that code
+/// (see `storage`); a well-formed code with no saved room is reported
+/// by the caller as "room not found", not as an invalid code.
+pub fn rejoin_code(code: &str) -> Result<String, &'static str> {
+    let code = normalize_pairing_code(code);
+    if is_valid_pairing_code(&code) {
+        Ok(code)
+    } else {
+        Err("That code does not look right. It should look like DROP-AAAA-AAAA-AAAA.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_code_has_the_right_shape() {
+        for _ in 0..50 {
+            let code = generate_pairing_code();
+            assert!(is_valid_pairing_code(&code), "bad code: {code}");
+            assert_eq!(code.len(), 19); // DROP- + 12 chars + 2 dashes
+            assert!(code.starts_with("DROP-"));
+        }
+    }
+
+    #[test]
+    fn generated_codes_are_not_all_the_same() {
+        let codes: Vec<String> = (0..10).map(|_| generate_pairing_code()).collect();
+        let unique: std::collections::HashSet<&String> = codes.iter().collect();
+        assert!(unique.len() > 1);
+    }
+
+    #[test]
+    fn format_and_validate_round_trip() {
+        assert_eq!(
+            format_pairing_code("abcd2345efgh"),
+            Some("DROP-ABCD-2345-EFGH".to_string())
+        );
+        assert_eq!(format_pairing_code("short"), None);
+        assert_eq!(format_pairing_code("abcd2345efgh6789"), None); // 16 chars, too long
+        assert_eq!(format_pairing_code("abcd2345efgI"), None); // I is excluded
+        assert!(is_valid_pairing_code("drop-abcd-2345-efgh"));
+        assert!(is_valid_pairing_code("DROP-ABCD-2345-EFGH"));
+        assert!(!is_valid_pairing_code("DROP-ABCD-2345"));
+        assert!(!is_valid_pairing_code("XX-ABCD-2345-EFGH"));
+        assert!(!is_valid_pairing_code("DROP-ABCD-2345-EFGI")); // I excluded
+    }
+
+    #[test]
+    fn website_style_codes_are_rejected() {
+        // v0.2.2: this app is its own thing, not cross-compatible
+        // with the website — its QD- codes must not open here.
+        assert!(!is_valid_pairing_code("QD-ABCD-2345-EFGH-6789"));
+        assert!(!is_valid_pairing_code("QD-ABCD-2345-EFGH"));
+        assert!(rejoin_code("QD-ABCD-2345-EFGH-6789").is_err());
+    }
+
+    #[test]
+    fn rejoin_accepts_valid_rejects_garbage() {
+        assert!(rejoin_code("DROP-ABCD-2345-EFGH").is_ok());
+        assert!(rejoin_code("hello").is_err());
+        assert!(rejoin_code("").is_err());
+    }
+}

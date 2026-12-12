@@ -1,0 +1,236 @@
+/* Quest Drop — clean-room Rust Android app
+   Copyright (c) 2026 RaggedyBlueBox — MIT
+   Original CSS only. Dark navy + bright pink, large bold headings,
+   small uppercase grey labels, rounded inputs and buttons. */
+
+:root {
+  --bg: #0b0f1a;
+  --surface: #131a2c;
+  --field: #0f1524;
+  --text: #ffffff;
+  --muted: #9aa3b8;
+  --border: #2a3348;
+  --pink: #ff2e7e;
+  --pink-deep: #d61e68;
+  --pink-soft: #ff5c9d;
+  --gold: #ffd166;
+  --radius: 14px;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --shadow-pink: 0 10px 28px rgba(255, 46, 126, 0.35);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(600px 300px at 50% -80px, rgba(255, 46, 126, 0.22), transparent 70%),
+    linear-gradient(180deg, #0d1322 0%, var(--bg) 320px);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+@keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes toastIn { from { opacity: 0; transform: translate(-50%, 12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes pulseGlow { 0%, 100% { box-shadow: 0 0 0 0 rgba(255, 46, 126, 0.45); } 50% { box-shadow: 0 0 0 12px rgba(255, 46, 126, 0); } }
+.app-main, .app-header { animation: fadeUp 0.35s ease both; }
+
+.app { min-height: 100vh; display: flex; flex-direction: column; }
+.app-main { flex: 1; width: 100%; max-width: 1180px; margin: 0 auto; padding: 16px; }
+
+.app-header { padding: 20px 16px 4px; max-width: 1180px; margin: 0 auto; width: 100%; }
+.logo { font-size: 28px; font-weight: 900; letter-spacing: 0.04em; }
+.tagline { color: var(--muted); margin: 6px 0 0; font-size: 15px; }
+
+.lede { font-size: 22px; font-weight: 800; line-height: 1.3; margin: 24px 0 8px; }
+.lede-sub { color: var(--muted); line-height: 1.5; }
+.hint { color: var(--muted); font-size: 13px; line-height: 1.5; }
+
+/* Buttons */
+.btn {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 12px 20px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+}
+.btn-primary { background: linear-gradient(180deg, var(--pink-soft), var(--pink) 55%, var(--pink-deep)); border-color: var(--pink); color: #fff; box-shadow: var(--shadow-pink); }
+.btn { transition: transform 0.08s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease; }
+.btn:active { transform: scale(0.97); }
+.btn-primary:active { box-shadow: 0 4px 14px rgba(255, 46, 126, 0.35); }
+.btn-ghost:active { background: #1c2438; }
+.btn-ghost { background: transparent; }
+.btn-block { display: block; width: 100%; margin: 10px 0; }
+.btn-small { padding: 8px 12px; font-size: 12px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.link-btn { background: none; border: none; color: var(--pink-soft); cursor: pointer; font-size: 14px; padding: 8px 0; }
+
+/* Forms */
+.field-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  margin: 18px 0 6px;
+  text-transform: uppercase;
+}
+.field {
+  width: 100%;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  padding: 13px 14px;
+  font-size: 16px;
+  outline: none;
+}
+.field:focus { border-color: var(--pink); box-shadow: 0 0 0 3px rgba(255, 46, 126, 0.25); }
+.field::placeholder { color: #5b6579; }
+.textarea { min-height: 88px; resize: vertical; font-family: inherit; }
+.name-row { display: flex; gap: 10px; align-items: center; }
+.name-row .field { flex: 1; }
+.avatar {
+  width: 46px; height: 46px; flex: none;
+  background: var(--pink);
+  border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 22px; font-weight: 900; color: #fff;
+}
+.search-row { display: flex; gap: 10px; }
+.search-row .field { flex: 1; }
+
+/* Pills */
+.pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 9px 14px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.pill { transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease; }
+.pill:active { transform: scale(0.96); }
+.pill-selected { background: linear-gradient(180deg, var(--pink-soft), var(--pink)); border-color: var(--pink); color: #fff; box-shadow: var(--shadow-pink); }
+.search-results { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.search-result {
+  text-align: left; background: var(--surface); border: 1px solid var(--border);
+  color: var(--text); border-radius: 10px; padding: 10px 12px; cursor: pointer; font-size: 14px;
+}
+.divider { text-align: center; color: var(--muted); margin: 22px 0 6px; font-size: 13px; }
+
+/* Creator layout — responsive / foldable / tablet.
+   <600px: single column, stacked.
+   >=840px: two-pane — form on the left, map + sent quests on the right.
+   The 600–840px range (folded foldable, small tablet) stays single
+   column but wider, so nothing is ever squeezed into two panes. */
+.creator-layout { display: grid; grid-template-columns: 1fr; gap: 20px; margin-top: 8px; }
+@media (min-width: 840px) {
+  .creator-layout { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; }
+  .creator-side { position: sticky; top: 12px; }
+}
+@media (min-width: 1200px) {
+  .app-main { max-width: 1280px; }
+}
+
+/* Map — own tile grid, no Leaflet, no copied code. */
+.map-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.map {
+  position: relative;
+  height: 340px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  overflow: hidden;
+  background: #c8d2dc;
+}
+.map-tile { width: 100%; height: 100%; object-fit: cover; display: block; }
+.map-centre-pin {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  font-size: 30px;
+  background: var(--pink); border-radius: 12px; padding: 6px 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+.map-pin-badge {
+  position: absolute; left: calc(50% + 14px); top: calc(50% - 26px);
+  background: #fff; color: var(--pink); border-radius: 999px;
+  width: 22px; height: 22px; display: flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 900;
+}
+.map-controls { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
+.map-controls .btn { padding: 9px 13px; }
+.map-attribution { padding: 0 12px 12px; margin: 0; color: var(--muted); font-size: 12px; }
+.map-attribution a { color: var(--muted); }
+
+/* Share panel + sent quests */
+.share-panel {
+  margin-top: 20px; padding: 16px;
+  background: var(--surface); border: 1px solid var(--pink);
+  border-radius: var(--radius);
+}
+.share-panel h3 { margin: 0 0 4px; letter-spacing: 0.06em; }
+.sent { margin-top: 20px; }
+.sent h3, .creator-head h2, .rejoin h2 { letter-spacing: 0.06em; }
+.sent-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 12px; margin: 8px 0;
+}
+.sent-info { flex: 1; min-width: 160px; }
+.sent-title { margin: 0; font-weight: 700; }
+.sent-meta { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+.sent-badge { background: var(--pink); color: #fff; font-size: 11px; font-weight: 900; border-radius: 999px; padding: 4px 9px; letter-spacing: 0.06em; }
+.room-banner { color: var(--pink-soft); font-weight: 700; }
+
+/* Toast */
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  background: #1c2438; border: 1px solid var(--border); color: var(--text);
+  border-radius: 999px; padding: 12px 18px; font-size: 14px;
+  max-width: calc(100vw - 32px); text-align: center; z-index: 50;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5); cursor: pointer;
+}
+
+/* Premium start / splash hero — original art, no game assets. */
+.splash-hero {
+  margin: 18px 0 20px; padding: 28px 22px 24px; text-align: center;
+  background: linear-gradient(160deg, #1a2340 0%, #131a2c 55%, #2a0f22 100%);
+  border: 1px solid #2a3348; border-radius: 20px; box-shadow: var(--shadow);
+}
+.splash-mark {
+  width: 84px; height: 84px; margin: 0 auto 14px; border-radius: 22px;
+  background: linear-gradient(180deg, var(--pink-soft), var(--pink) 60%, var(--pink-deep));
+  display: flex; align-items: center; justify-content: center; font-size: 44px;
+  box-shadow: var(--shadow-pink); animation: pulseGlow 2.4s ease-in-out infinite;
+}
+.splash-hero .logo { font-size: 34px; letter-spacing: 0.08em; }
+.splash-hero .tagline { font-size: 16px; }
+.hero-cta { text-align: left; }
+.hero-cta .btn-block { margin: 12px 0; padding: 15px 20px; font-size: 15px; }
+.btn-sub { display: block; font-size: 12px; font-weight: 600; opacity: 0.85; letter-spacing: 0; margin-top: 3px; }
+
+/* Mission cards — game-menu presentation. */
+.sent-row { box-shadow: var(--shadow); border-left: 4px solid var(--pink); }
+.sent-row:hover { border-color: var(--pink-soft); }
+.sent-title { font-size: 16px; letter-spacing: 0.01em; }
+.sent-meta { font-size: 13px; }
+.empty-state {
+  margin: 10px 0; padding: 22px 16px; text-align: center; color: var(--muted);
+  background: var(--surface); border: 1px dashed var(--border); border-radius: var(--radius);
+}
+.empty-state .empty-glyph { font-size: 30px; display: block; margin-bottom: 8px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 16px; box-shadow: var(--shadow); }
+h2, h3 { font-weight: 900; letter-spacing: 0.08em; text-transform: uppercase; }
+.logo { letter-spacing: 0.08em; }
+.toast { animation: toastIn 0.25s ease both; }
+
+.app-footer { padding: 20px 16px 28px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.app-footer p { margin: 2px 0; }
+.start { max-width: 560px; }
+.rejoin { max-width: 560px; }

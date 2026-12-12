@@ -1,0 +1,3891 @@
+// Quest Drop — native Slint bridge (v0.2.3)
+// Copyright (c) 2026 RaggedyBlueBox
+// SPDX-License-Identifier: MIT
+//
+// Wires the Slint UI (ui/app.slint) to the pure-Rust core:
+// form state, presets, map tiles, place search, sharing, storage.
+// All network runs on background threads; the UI thread is never
+// blocked. No WebView, no HTML, no CSS anywhere in this file.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
+
+use crate::cache::{
+    evict_tiles_now, load_last_view, reverse_geocode_cached, save_last_view,
+    search_places_cached,
+};
+use crate::deeplink::{current_intent_uri, room_from_intent_uri};
+use crate::clipboard::copy_text;
+use crate::map::{
+    grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
+    map_fraction_from_latlon_centred_sized, next_zoom, pan_centre,
+    pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep, Place,
+    CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM,
+};
+use crate::models::{missing_field_message, missing_fields, validate_quest, Mission, QuestType, Reward, Room};
+use crate::presets::preset_form_values;
+use crate::room::{create_room, rejoin_code};
+use crate::share::{decode_share_link, encode_share_link};
+use crate::storage::{default_data_dir, load_room, save_room};
+use crate::tiles::{
+    blank_tile, cached_display_tile, cols_for_width, fetch_display_tile,
+    rows_for_height, supersample_factor, tile_grid_centred_cols,
+    upscale_parent_tile, GradedTile,
+};
+use crate::{AppWindow, MapTile, SentQuest};
+
+#[derive(Debug, Clone)]
+pub struct SharedState {
+    pub room: Option<Room>,
+    pub centre_lat: f64,
+    pub centre_lon: f64,
+    pub zoom: u8,
+    pub pin: Option<(f64, f64)>,
+    /// Last search results, in the same order as the UI's
+    /// suggestion list, so picking one by index is exact.
+    pub suggestions: Vec<Place>,
+    /// Query the last suggestion fetch was for (keystroke guard).
+    pub last_suggestion_query: String,
+    /// Tile cache: (zoom, x, y, factor) -> graded display tile,
+    /// so panning or zooming back is instant instead of
+    /// re-fetching. v0.3.25: the supersample factor is part of
+    /// the key — a 256 tile and its 512 composite must never
+    /// collide after a rotation/fold/scale change. Bounded by
+    /// entries AND bytes (see store_tile): a 512 composite is
+    /// ~786KB, so the old 128-entry cap could reach ~100MB.
+    pub tile_cache: HashMap<(u8, u32, u32, u32), GradedTile>,
+    /// Bumped on every refresh_tiles call. A tile fetch from an
+    /// older refresh is stale and is dropped instead of
+    /// overwriting newer tiles.
+    pub tile_generation: u64,
+    /// v0.3.2: the tile load state machine for the current view
+    /// (see TileLoadState below). Replaces the old
+    /// `tile_retry_attempts` counter, which is what broke the
+    /// 0.3.1 first open: it capped auto-retries at 2 per view,
+    /// and once spent, refresh_tiles set `map-loading = false`
+    /// while tiles were STILL missing — pink third, no overlay,
+    /// no further attempt until the user panned.
+    pub tile_load: TileLoadState,
+    /// Centre/zoom the load state belongs to; moving the map
+    /// resets the retry budget to 0.
+    pub last_tile_centre: (f64, f64, u8),
+    /// Pinch-zoom gesture state (v0.3.4): the zoom the current
+    /// pinch started at, and the last zoom applied during it.
+    /// The Slint ScaleRotateGestureHandler reports a cumulative
+    /// scale (1.0 at gesture start); Rust maps it to whole zoom
+    /// steps via map::pinch_target_zoom, so the map only ever
+    /// re-fetches when the zoom actually changes.
+    pub pinch_start_zoom: Option<u8>,
+    pub pinch_last_zoom: u8,
+    /// v0.3.6 square-tile grid: how many rows the current map
+    /// rectangle needs (rows from tiles::rows_for_height on the
+    /// window size), and the tile size in logical pixels
+    /// (window width / 3).
+    /// v0.3.15 CENTRED grid: 4 columns, not 3 (see map.rs), and
+    /// the centre tile's top-left corner in logical px
+    /// (tile_centre_x_px / tile_centre_y_px), so the tile model
+    /// can place the grid centred on centre_lat/lon instead of
+    /// anchored to tile boundaries at (0, 0) — the 0.3.14 pin
+    /// mismatch (label ~2 tiles south of the rendered pin,
+    /// pin moved ~6 blocks north on rejoin). The pin math uses
+    /// map_visible_height_tiles (win_h / tile_px), the VISIBLE
+    /// height in tiles, not tile_rows — the grid has spare rows
+    /// above and below the visible area, and the old rows math
+    /// stretched every tap's lat/lon by rows/visible.
+    pub tile_rows: usize,
+    /// v0.3.25 dynamic grid: column count for the current window
+    /// (5 on phones, more on tablets/foldables), the visible
+    /// width in tiles (win_w / tile_px, no longer always 3),
+    /// and the supersample factor the current display scale
+    /// needs (1 or 2 — see tiles::supersample_factor).
+    pub tile_cols: usize,
+    pub tile_px: f32,
+    pub tile_centre_x_px: f32,
+    pub tile_centre_y_px: f32,
+    pub map_visible_width_tiles: f32,
+    pub map_visible_height_tiles: f32,
+    pub tile_factor: u32,
+    /// v0.3.25 small tweak: suppress the next map pin-drop until
+    /// this instant. OPEN ROOM fires on press; the finger's
+    /// release then lands on the creator map and used to drop or
+    /// nudge the pin by ~100m. Set on every room load.
+    pub suppress_pin_until: Option<std::time::Instant>,
+    /// Last share-link URI handled from an incoming intent, so
+    /// the 500ms poll does not reload the same room forever.
+    pub last_intent_uri: Option<String>,
+    /// v0.3.6 animated zoom: true while a zoom transition is
+    /// running — the new zoom's tiles load into layer B and
+    /// crossfade in, while layer A scales to match. While true,
+    /// refresh_tiles targets layer B, so a pan mid-zoom does
+    /// not clobber the incoming layer. `zoom_anim_start` is
+    /// the zoom the animation started from, so a second zoom
+    /// step mid-animation scales 2^(delta) from the start
+    /// instead of compounding wrongly.
+    pub zoom_animating: bool,
+    pub zoom_anim_start: u8,
+    /// v0.3.8 double-tap zoom: the last tap that dropped a pin
+    /// (when it happened, and where, as map fractions). A second
+    /// tap within 400ms at (nearly) the same spot is a
+    /// double-tap, not a second pin — see is_double_tap and the
+    /// drop-pin-at handler. Cleared when a double-tap zooms, so
+    /// the tap after that is a fresh single tap again.
+    pub last_pin_drop: Option<(std::time::Instant, f64, f64)>,
+    /// v0.3.22 animated recentre: the centre glide in flight
+    /// (if any) — from/to lat/lon, when it started, how long
+    /// it runs. A drag (pan-map-by) cancels it, so the finger
+    /// always wins over a programmatic move. See
+    /// start_centre_anim below.
+    pub centre_anim: Option<CentreAnim>,
+    /// v0.3.23 photo-smooth pan: the fling in flight (if any)
+    /// — velocity in logical px/s, when the last step ran, and
+    /// the pixel offset accumulated since the last centre
+    /// commit. The map layer translates under the finger via
+    /// the Slint-owned map-pan-offset (no Rust round trip),
+    /// and the centre only commits when the accumulated offset
+    /// passes half a tile (~80px) or the fling ends — so the
+    /// map never snaps to tile boundaries mid-drag. A new
+    /// press, drag, pinch, zoom, or recentre cancels it.
+    pub fling: Option<FlingAnim>,
+    /// v0.3.23: recent pan-moved samples (time, dx, dy in
+    /// logical px) for the fling velocity estimate at release.
+    pub pan_samples: std::collections::VecDeque<(std::time::Instant, f32, f32)>,
+    /// v0.3.23: when the last view (centre/zoom) was last
+    /// persisted to the disk cache — throttled to one write
+    /// per 2s, so a drag does not fsync on every tile refresh.
+    pub last_view_saved_at: std::time::Instant,
+}
+
+/// v0.3.23: one inertial fling. `vx`/`vy` are the velocity in
+/// logical px/s at the last step; `last` is when that step ran;
+/// `ox`/`oy` are the pixel offset accumulated since the last
+/// centre commit (the same offset the Slint layer shows). The
+/// step chain (step_fling) decays the velocity ~6% per 16ms
+/// frame and commits the centre whenever the offset passes
+/// half a tile, so a long fling re-tiles smoothly instead of
+/// jumping at the end.
+#[derive(Debug, Clone, Copy)]
+pub struct FlingAnim {
+    pub vx: f32,
+    pub vy: f32,
+    pub last: std::time::Instant,
+    pub ox: f32,
+    pub oy: f32,
+    /// When this fling was created — the step chain's identity.
+    /// `last` moves every step, so it cannot identify the chain;
+    /// `started` never changes, so a cancel (or a newer fling)
+    /// is detected when the live fling's `started` differs.
+    pub started: std::time::Instant,
+}
+
+/// The tile load state machine (v0.3.2) — the unit-tested source
+/// of truth for "is the map still loading, and should it retry".
+///
+/// Root cause of the 0.3.1 first-open pink third, found by
+/// reading refresh_tiles against the Ramus timeline:
+/// 1. The first refresh ran at APP STARTUP (run_ui, before
+///    ui.run(), while screen == 0), so its retries were spent
+///    before the user ever saw the map — by the time NEW QUEST
+///    was tapped, the 2-attempt budget was already gone.
+/// 2. When the budget was spent, the completion handler set
+///    `map-loading = false` EVEN THOUGH tiles were still
+///    missing, so the overlay never showed during the stall.
+/// 3. Each tile fetch built a fresh reqwest client (a new TLS
+///    handshake per attempt), so the 9-tile burst was up to 27
+///    handshakes — OSM throttles that, and the last-launched
+///    tiles (the right column, centre-first ordering) failed.
+/// 4. The completion counter (`done`/`failed` Arcs) was only
+///    incremented inside the event-loop closure AFTER a stale
+///    generation check — a stale tile's early return skipped
+///    the count, so the "all done" branch could never fire
+///    for the new generation either.
+///
+/// The fix, all in this struct + refresh_tiles:
+/// - `pending` is the set of grid indices still missing for
+///   the CURRENT generation. Loading is true while pending is
+///   non-empty OR a retry is scheduled — it can never be
+///   cleared while a tile is still blank.
+/// - A refresh that ends with failures schedules ONE delayed
+///   re-refresh (2s) as long as the budget (12 attempts per
+///   view, ~30s of throttle window) is not spent. The budget
+///   resets when the centre/zoom changes OR when the creator
+///   is (re)opened, so opening the map always starts fresh.
+/// - The refresh itself is triggered on creator open
+///   (on_new_quest), not only at startup, so the fetch and
+///   the overlay start while the map is actually visible.
+/// - Fetches run on a 3-worker pool (bounded concurrency,
+///   OSM-friendly) over ONE shared client (tiles.rs), not 9
+///   parallel threads each with its own client.
+/// - Stale generations are dropped by the generation check
+///   BEFORE they touch `pending`, and `pending` is replaced
+///   wholesale by each new refresh — so a stale completion
+///   can never clear the new generation's loading state.
+#[derive(Debug, Clone, Default)]
+pub struct TileLoadState {
+    /// Grid indices (0..grid length) still missing for this
+    /// generation. The grid is 4 columns x `tile_rows` rows in
+    /// v0.3.15 (3 columns in v0.3.6), not a fixed 3x3 — the
+    /// length varies with the window size.
+    pub pending: std::collections::HashSet<usize>,
+    /// Indices that failed in the current refresh.
+    pub failed: std::collections::HashSet<usize>,
+    /// Auto-retry re-refreshes spent on the current view.
+    pub attempts: u32,
+    /// A delayed re-refresh is already scheduled; don't schedule
+    /// a second one for the same failure set.
+    pub retry_scheduled: bool,
+}
+
+/// Auto-retry budget per view: 12 re-refreshes, 2s apart, is
+/// ~30s of throttle window — far more than OSM's short burst
+/// throttle lasts, and it resets on every pan/zoom/open.
+pub const TILE_RETRY_BUDGET: u32 = 12;
+
+impl TileLoadState {
+    /// Start tracking a refresh: these indices are missing now.
+    pub fn start(&mut self, misses: &[usize]) {
+        self.pending = misses.iter().copied().collect();
+        self.failed.clear();
+        self.retry_scheduled = false;
+    }
+
+    /// One tile finished: remove it from pending; record a
+    /// failure so the refresh knows a retry is owed.
+    pub fn complete(&mut self, i: usize, ok: bool) {
+        self.pending.remove(&i);
+        if ok {
+            self.failed.remove(&i);
+        } else {
+            self.failed.insert(i);
+        }
+    }
+
+    /// True while any tile is still missing, or while a retry
+    /// is scheduled to fetch one — the loading overlay must
+    /// stay up in both cases. This is the ONLY predicate the
+    /// overlay may be cleared by: never clear it while a tile
+    /// is still blank.
+    pub fn is_loading(&self) -> bool {
+        !self.pending.is_empty() || self.retry_scheduled
+    }
+
+    /// True when the refresh finished but at least one tile
+    /// failed — a retry is owed.
+    pub fn needs_retry(&self) -> bool {
+        self.pending.is_empty() && !self.failed.is_empty()
+    }
+
+    /// True when a retry is owed AND the budget is not spent.
+    pub fn should_retry(&self) -> bool {
+        self.needs_retry() && self.attempts < TILE_RETRY_BUDGET
+    }
+
+    /// True when the auto-retry budget is spent AND tiles are
+    /// still missing — the load has FAILED, not just stalled.
+    /// v0.3.3: "Loading map..." must never spin forever. When
+    /// this is true, refresh_tiles clears the loading overlay
+    /// and the UI shows the failure state ("Map tiles could
+    /// not load — tap to retry") instead. A tap on that state
+    /// (retry-tiles) or any pan/zoom/open resets `attempts` and
+    /// re-fetches the failed tiles — they are never cached as
+    /// blank, so they are never stranded.
+    pub fn is_failed(&self) -> bool {
+        self.needs_retry() && self.attempts >= TILE_RETRY_BUDGET
+    }
+
+    /// Grid indices that failed in the current refresh, for the
+    /// failure state / retry path. Empty when nothing failed.
+    pub fn failed_indices(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.failed.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Elide a long string to at most `max` chars, with "...".
+/// Used for the collapsed sheet's "Pinned:" line (v0.3.2: it
+/// truncated mid-word at the right edge, "Miami Beach,
+/// Miami-[" — no wrap, no elision).
+pub fn elide_text(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max.saturating_sub(3)).collect();
+        format!("{head}...")
+    }
+}
+
+/// One animated recentre (v0.3.22): the map glides from one
+/// centre to another over CENTRE_ANIM_MS instead of jumping.
+/// The animation is a chain of 16ms single-shot timers on the
+/// Slint event loop (same pattern as the zoom animation's
+/// finish_zoom_swap): each step eases the centre along the
+/// from->to line with map::smoothstep, re-pins the UI and
+/// refreshes tiles, so the tiles glide with the centre instead
+/// of swapping underneath it. Stored in SharedState so a drag
+/// can cancel it mid-flight (see on_pan_map_by) and a new
+/// recentre replaces the old one instead of stacking.
+#[derive(Debug, Clone, Copy)]
+pub struct CentreAnim {
+    pub from_lat: f64,
+    pub from_lon: f64,
+    pub to_lat: f64,
+    pub to_lon: f64,
+    pub started: std::time::Instant,
+    pub duration_ms: u64,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        SharedState {
+            room: None,
+            centre_lat: DEFAULT_LAT,
+            centre_lon: DEFAULT_LON,
+            zoom: DEFAULT_ZOOM,
+            pin: None,
+            suggestions: Vec::new(),
+            last_suggestion_query: String::new(),
+            tile_cache: HashMap::new(),
+            tile_generation: 0,
+            tile_load: TileLoadState::default(),
+            last_tile_centre: (DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM),
+            pinch_start_zoom: None,
+            pinch_last_zoom: DEFAULT_ZOOM,
+            // v0.3.6: 480x900 phone default — 160px tiles, 8
+            // rows. v0.3.15: 4 columns, centred grid — the
+            // centre tile's top-left is (win_w/2 - frac_x *
+            // tile_px, win_h/2 - frac_y * tile_px), and the
+            // visible height is win_h / tile_px tiles.
+            // refresh_tiles recomputes all of these from the
+            // real window size on every refresh.
+            tile_rows: 8,
+            tile_cols: 5,
+            tile_px: 160.0,
+            tile_centre_x_px: 240.0 - grid_centre_fraction(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM).0 as f32 * 160.0,
+            tile_centre_y_px: 450.0 - grid_centre_fraction(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM).1 as f32 * 160.0,
+            map_visible_width_tiles: 480.0 / 160.0,
+            map_visible_height_tiles: 900.0 / 160.0,
+            tile_factor: 1,
+            suppress_pin_until: None,
+            last_intent_uri: None,
+            zoom_animating: false,
+            zoom_anim_start: DEFAULT_ZOOM,
+            last_pin_drop: None,
+            centre_anim: None,
+            fling: None,
+            pan_samples: std::collections::VecDeque::new(),
+            // Long ago, so the first refresh persists the view.
+            last_view_saved_at: std::time::Instant::now()
+                - std::time::Duration::from_secs(60),
+        }
+    }
+}
+
+/// Double-tap detection (v0.3.8): the top bar's + / - buttons
+/// are gone, so double-tap is one of the two zoom paths (the
+/// other is pinch). The Slint TouchArea used to fire
+/// `double-clicked => zoom-map(1)` AND drop a pin on the second
+/// tap's release, so a double-tap zoomed AND re-dropped the pin.
+/// Now the Slint handler is gone and Rust decides: a tap is a
+/// double-tap when the previous pin drop was under 400ms ago
+/// and within 0.03 of the same map fraction in both axes
+/// (about 14px on a 480px phone — a real second tap lands on
+/// the same spot, a new tap elsewhere does not). Pure helper,
+/// unit-tested; the handler passes the elapsed time so the
+/// 400ms window is testable without sleeping.
+pub fn is_double_tap(
+    last: Option<(std::time::Instant, f64, f64)>,
+    elapsed_ms: u128,
+    fx: f64,
+    fy: f64,
+) -> bool {
+    let Some((_, last_fx, last_fy)) = last else {
+        return false;
+    };
+    elapsed_ms < 400 && (fx - last_fx).abs() < 0.03 && (fy - last_fy).abs() < 0.03
+}
+
+/// The quest description, shortened for a sent-quest card.
+/// v0.3.1: the description existed in the form but was invisible
+/// after sharing — the card showed only title, type, date, hearts
+/// and pin. Cards now show the first 140 chars (full text when
+/// shorter), so a quest's "what to do" is actually visible.
+pub fn short_details(details: &str) -> String {
+    let trimmed = details.trim();
+    if trimmed.chars().count() <= 140 {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(137).collect();
+        format!("{head}...")
+    }
+}
+
+/// A cached display tile for a grid cell, if one was fetched
+/// before at this supersample factor.
+pub fn cached_tile(
+    state: &SharedState,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    factor: u32,
+) -> Option<GradedTile> {
+    state.tile_cache.get(&(zoom, x, y, factor)).cloned()
+}
+
+/// In-memory tile cache bounds (v0.3.25 optimization): at most
+/// 80 entries and ~64MB of pixels, whichever bites first. A 512
+/// composite is ~786KB, so entries alone no longer bound memory.
+pub const MAX_MEMORY_TILES: usize = 80;
+pub const MAX_MEMORY_TILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Store a fetched tile in the cache, keeping it bounded.
+/// Eviction prefers tiles from OTHER zoom levels / factors first
+/// (the previous view's tiles are the right ones to drop, not
+/// the current view's), then anything else.
+pub fn store_tile(
+    state: &mut SharedState,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    factor: u32,
+    tile: GradedTile,
+) {
+    state.tile_cache.insert((zoom, x, y, factor), tile);
+    loop {
+        let bytes: usize = state.tile_cache.values().map(|t| t.pixels.len()).sum();
+        if state.tile_cache.len() <= MAX_MEMORY_TILES && bytes <= MAX_MEMORY_TILE_BYTES {
+            break;
+        }
+        let victim = state
+            .tile_cache
+            .keys()
+            .find(|(z, _, _, f)| *z != zoom || *f != factor)
+            .cloned()
+            .or_else(|| {
+                state
+                    .tile_cache
+                    .keys()
+                    .find(|k| **k != (zoom, x, y, factor))
+                    .cloned()
+            });
+        match victim {
+            Some(k) => {
+                state.tile_cache.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Build a tile model for the map: one MapTile per grid cell,
+/// each drawn SQUARE at `tile_px` with `image-fit: fill` (see
+/// ui/app.slint) — no cropping, no upscale, no seam. `images`
+/// is one slint::Image per cell, in reading order, for the
+/// v0.3.15 CENTRED grid: 4 columns, centre tile at (col 2,
+/// row rows/2), whose top-left corner is
+/// (centre_tile_x, centre_tile_y) in logical px — so the
+/// centre lat/lon sits exactly at the screen centre and the
+/// tiles agree with the pin math (see map.rs v0.3.15 note).
+/// The old anchored model (tile (cx-1, cy-rows/2) at x=0, y=0)
+/// is what made every pin's label ~2 tiles off its rendered
+/// street in 0.3.14.
+fn build_tile_model(
+    images: Vec<slint::Image>,
+    tile_px: f32,
+    rows: usize,
+    cols: usize,
+    centre_tile_x: f32,
+    centre_tile_y: f32,
+) -> ModelRc<MapTile> {
+    let centre_row = (rows.max(3) / 2) as f32;
+    let centre_col = (cols.max(4) / 2) as f32;
+    let tiles: Vec<MapTile> = images
+        .into_iter()
+        .enumerate()
+        .map(|(i, image)| MapTile {
+            image,
+            x: centre_tile_x + ((i % cols) as f32 - centre_col) * tile_px,
+            y: centre_tile_y + ((i / cols) as f32 - centre_row) * tile_px,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(tiles))
+}
+
+/// A model of blank tiles for a grid of `cells` cells.
+fn blank_tile_model(
+    cells: usize,
+    tile_px: f32,
+    rows: usize,
+    cols: usize,
+    centre_tile_x: f32,
+    centre_tile_y: f32,
+) -> ModelRc<MapTile> {
+    let blank = blank_tile().to_slint_image();
+    build_tile_model(vec![blank; cells], tile_px, rows, cols, centre_tile_x, centre_tile_y)
+}
+
+/// Replace one cell of a tile model (layer A = false, B = true).
+/// The model is a VecModel, so set_row_data swaps the cell in
+/// place without rebuilding the whole grid. The cell keeps the
+/// centred-grid geometry (same centre-tile origin as
+/// build_tile_model), or a swapped-in tile would jump a tile
+/// sideways from its neighbours.
+fn set_tile_in_model(
+    ui: &AppWindow,
+    layer_b: bool,
+    i: usize,
+    img: slint::Image,
+    tile_px: f32,
+    rows: usize,
+    cols: usize,
+    centre_tile_x: f32,
+    centre_tile_y: f32,
+) {
+    let centre_row = (rows.max(3) / 2) as f32;
+    let centre_col = (cols.max(4) / 2) as f32;
+    let model = if layer_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
+    model.set_row_data(
+        i,
+        MapTile {
+            image: img,
+            x: centre_tile_x + ((i % cols) as f32 - centre_col) * tile_px,
+            y: centre_tile_y + ((i / cols) as f32 - centre_row) * tile_px,
+        },
+    );
+}
+
+/// First letter of a name, uppercased, or "?" when empty.
+/// Used for the avatar on typing AND on rejoin (v0.2.1 bug: the
+/// rejoin path never set it, so it stayed "?" after COMING BACK).
+pub fn avatar_initial_for(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Apply a searched place to the map state: centre on it AND set
+/// the pin to it. v0.2.1 bug: search only set the label, not the
+/// pin, so SHARE still failed with "Pick a location first".
+/// Returns the pin lat/lon, or None when the place has none.
+pub fn apply_place_to_state(state: &mut SharedState, place: &Place) -> Option<(f64, f64)> {
+    let (lat, lon) = (place.lat_f64()?, place.lon_f64()?);
+    state.centre_lat = lat;
+    state.centre_lon = lon;
+    state.pin = Some((lat, lon));
+    Some((lat, lon))
+}
+
+/// Where the pin should be drawn on the map rectangle, as a
+/// fraction (0.0..1.0) of its width/height, or None when the pin
+/// is off the visible tiles. v0.3.15: uses the CENTRED math
+/// (map_fraction_from_latlon_centred) with the VISIBLE height
+/// in tiles — the old row-aware math assumed the rectangle was
+/// centred on the centre AND `tile_rows` tiles tall, while the
+/// rendered grid was anchored to tile boundaries; that mismatch
+/// is the 0.3.14 pin/label bug (pin rendered ~2 tiles north of
+/// its label's street, and moved on rejoin). A pin at the
+/// centre now draws at (0.5, 0.5) and sits on its own street.
+pub fn pin_fraction_for(state: &SharedState) -> Option<(f64, f64)> {
+    let (lat, lon) = state.pin?;
+    map_fraction_from_latlon_centred_sized(
+        state.centre_lat,
+        state.centre_lon,
+        state.zoom,
+        state.map_visible_width_tiles as f64,
+        state.map_visible_height_tiles as f64,
+        lat,
+        lon,
+    )
+}
+
+/// Push the pin's drawn position into the UI (and has-pin).
+/// Call after any centre / zoom / pin change.
+pub fn set_pin_ui(ui: &AppWindow, state: &SharedState) {
+    match pin_fraction_for(state) {
+        Some((fx, fy)) => {
+            ui.set_pin_x(fx as f32);
+            ui.set_pin_y(fy as f32);
+            ui.set_pin_visible(true);
+        }
+        None => ui.set_pin_visible(false),
+    }
+    ui.set_has_pin(state.pin.is_some());
+}
+
+/// v0.3.12: restore a room's pin from its first pinned quest,
+/// or clear the pin when the room has none. Pure + unit-tested
+/// (see the tests below); both rejoin paths (code and link) use
+/// it, so a rejoin can never leave a STALE pin from a previous
+/// room behind, and a pin-less room never inherits one.
+///
+/// The 0.3.11 Ramus test saw LOCATION "Search at the top or
+/// tap the map to drop a pin." and the default Miami Beach
+/// centre after a rejoin — but the tester had deleted the only
+/// quest before leaving, so that room legitimately had no pin
+/// to restore. The pre-0.3.12 code only restored when a pinned
+/// mission existed and otherwise left pin/centre/label
+/// untouched, so the same symptom would ALSO appear if a room
+/// were rejoined while a stale pin was still in state (the old
+/// pin would survive, pointing at the wrong place). Now the
+/// else-branch explicitly clears: centre back to default, pin
+/// None, label None (the caller sets location_label to "").
+/// Returns the location label to show, or None when there is
+/// no pinned quest (whether or not the pinned quest has a
+/// label — a pinned quest with no label still clears a stale
+/// label, it just shows nothing).
+pub fn restore_room_pin_state(state: &mut SharedState, room: &Room) -> Option<String> {
+    if let Some(m) = room.missions.iter().find(|m| m.lat.is_some() && m.lon.is_some()) {
+        let (lat, lon) = (m.lat.unwrap(), m.lon.unwrap());
+        state.centre_lat = lat;
+        state.centre_lon = lon;
+        state.pin = Some((lat, lon));
+        m.location_label.clone()
+    } else {
+        state.centre_lat = DEFAULT_LAT;
+        state.centre_lon = DEFAULT_LON;
+        state.pin = None;
+        None
+    }
+}
+
+fn sent_meta(mission: &Mission) -> String {
+    let date = mission.created_at.format("%b %d, %Y %I:%M %p").to_string();
+    let pin = if mission.has_pin() { " - Dropped pin" } else { "" };
+    let hearts = if mission.reward_hearts == 1 { "1 heart".to_string() } else { format!("{} hearts", mission.reward_hearts) };
+    format!("{date} - {hearts}{pin}")
+}
+
+/// Build the room for a SHARE QUEST tap, from the LIVE values
+/// read at tap time — the UI's sender/partner/title right now,
+/// and the pin lat/lon from state right now. Returns the room
+/// with the new mission pushed, or the missing fields (in form
+/// order) when validation fails.
+///
+/// v0.3.6: this is the fix for the 0.3.5 share "regression".
+/// The validator itself was never stale — it reads live state.
+/// What actually happened in the 0.3.5 Ramus test: a
+/// focus-scroll mis-tap put the partner's text into the sender
+/// field, so PARTNER'S NAME was empty at tap time and the
+/// validator correctly refused — but the generic error never
+/// said which field was missing, and it stayed on screen after
+/// the field was filled, so the next tap looked like it had
+/// also failed. Extracting the build here makes the exact flow
+/// unit-testable: fill names + preset + tap pin at zoom 18 ->
+/// share must succeed (see the test below). The handler still
+/// owns saving and the UI updates.
+pub fn build_shared_room(
+    sender: &str,
+    partner: &str,
+    title: &str,
+    details: &str,
+    quest_type: QuestType,
+    reward: Reward,
+    location_label: Option<String>,
+    pin: Option<(f64, f64)>,
+    photo_path: &str,
+    existing: Option<Room>,
+) -> Result<Room, Vec<&'static str>> {
+    let missing = missing_fields(sender, partner, title, pin);
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    let (lat, lon) = pin.unwrap();
+    let mission = Mission::new(
+        title.trim().to_string(),
+        details.trim().to_string(),
+        quest_type,
+        reward,
+        location_label,
+        Some(lat),
+        Some(lon),
+    );
+    let mut room = existing.unwrap_or_else(|| create_room(sender, partner));
+    room.sender_name = sender.trim().to_string();
+    room.partner_name = partner.trim().to_string();
+    room.partner_photo_path = if photo_path.trim().is_empty() { None } else { Some(photo_path.trim().to_string()) };
+    room.missions.push(mission);
+    Ok(room)
+}
+
+/// The toast shown for a SHARE QUEST attempt, before any save.
+/// Validation failures return the exact user-facing message;
+/// a complete quest returns the success message. v0.2.1: the
+/// share handler MUST call this on every attempt and set the
+/// toast (plus the persistent share-error line) — in 0.2.0 a
+/// tap with no pin showed nothing at all, so the storage fix
+/// could not even be tested.
+pub fn share_toast_for(
+    sender: &str,
+    partner: &str,
+    title: &str,
+    pin: Option<(f64, f64)>,
+) -> String {
+    let problems = validate_quest(sender, partner, title, pin);
+    if let Some(first) = problems.into_iter().next() {
+        first
+    } else {
+        "Quest saved and link copied. Send it to your partner.".to_string()
+    }
+}
+
+fn set_sent_quests(ui: &AppWindow, room: &Option<Room>) {
+    let quests: Vec<SentQuest> = room
+        .as_ref()
+        .map(|r| {
+            r.missions
+                .iter()
+                .rev()
+                .map(|m| SentQuest {
+                    // ASCII only: "Buy her flowers - Gifts", no glyph.
+                    title: format!("{} - {}", m.title, m.quest_type.label()).into(),
+                    meta: sent_meta(m).into(),
+                    // v0.3.1: the description is on the card now —
+                    // before this it was saved but never displayed.
+                    details: short_details(&m.details).into(),
+                    id: m.id.clone().into(),
+                    done: m.done,
+                    hearts: m.reward_hearts as i32,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = quests.len() as i32;
+    ui.set_sent_quests(ModelRc::new(VecModel::from(quests)));
+    ui.set_sent_count(count);
+    // v0.2.1 progress view: sent vs done + hearts earned.
+    let (done, total, hearts, text, fraction) = room
+        .as_ref()
+        .map(|r| {
+            let done = r.done_count() as i32;
+            let total = r.missions.len() as i32;
+            (
+                done,
+                total,
+                r.hearts_earned() as i32,
+                r.progress_text(),
+                if total > 0 { done as f32 / total as f32 } else { 0.0 },
+            )
+        })
+        .unwrap_or((0, 0, 0, "No quests sent yet".to_string(), 0.0));
+    ui.set_progress_done(done);
+    ui.set_progress_total(total);
+    ui.set_progress_hearts(hearts);
+    ui.set_progress_text(text.into());
+    ui.set_progress_fraction(fraction);
+}
+
+/// The collapsed bottom sheet's two summary lines (v0.3.0):
+/// line 1 is the pin state, line 2 is the quest (or the hint that
+/// the form lives in the sheet). The Slint sheet shows exactly
+/// these strings; this helper is the unit-tested source of truth
+/// for the wording, so the sheet summary cannot drift from it.
+pub fn sheet_summary(has_pin: bool, location_label: &str, quest_title: &str) -> (String, String) {
+    // v0.3.2: both lines are elided (56 chars) — the collapsed
+    // sheet's "Pinned:" line used to truncate mid-word at the
+    // right edge with no "...", because the Slint text had no
+    // wrap/elision and the label can be a full reverse-geocoded
+    // address. The Slint collapsed lines also carry
+    // `overflow: elide;` as a second layer.
+    let line1 = if has_pin {
+        if location_label.is_empty() {
+            "Pinned location".to_string()
+        } else {
+            elide_text(&format!("Pinned: {location_label}"), 56)
+        }
+    } else {
+        "Tap the map to drop a pin".to_string()
+    };
+    let line2 = if quest_title.is_empty() {
+        "New Quest - names, quest, and sharing live here".to_string()
+    } else {
+        elide_text(quest_title, 56)
+    };
+    (line1, line2)
+}
+
+/// Toggle a sent quest's done flag, persist the room, and refresh
+/// the sent list + progress. Returns the toast to show, or None
+/// when no room is open or the id is unknown.
+pub fn toggle_done_toast(room: &mut Option<Room>, id: &str) -> Option<String> {
+    let room = room.as_mut()?;
+    let done = room.toggle_done(id)?;
+    let hearts = room
+        .missions
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.reward_hearts)
+        .unwrap_or(0);
+    Some(if done {
+        format!("Quest done - {} heart{} earned.", hearts, if hearts == 1 { "" } else { "s" })
+    } else {
+        "Quest marked not done.".to_string()
+    })
+}
+
+/// Tile size in logical pixels for a window width (v0.3.7).
+/// Logical size from a physical size and a scale factor: divide
+/// both axes by the scale. Pure, so it is unit-testable without a
+/// window.
+///
+/// v0.3.17 root cause of the 0.3.16 pin/label bias (PROVEN by
+/// measurement, not guessed): `slint::Window::size()` returns the
+/// size **in physical screen coordinates** (Slint 1.19.1 api.rs:
+/// "Returns the size of the window on the screen, in physical
+/// screen coordinates"), but the Slint layout — map-rect, the pin
+/// fractions, map-tile-px — is in LOGICAL pixels. refresh_tiles
+/// used the physical size as if it were logical, so on the Ramus
+/// device (720x1616 physical at scale ~1.69) it computed
+/// tile_px = 720/3 = 240 instead of 426/3 = 142, and put the
+/// grid centre at logical (360, 808) instead of the window
+/// centre (213, 478). Every tile then rendered 1.69x too big
+/// (240 logical = 406 physical px) with the whole grid shifted
+/// down-right, so the tile content at a tap sat ~1.4 tiles NORTH
+/// of the lat/lon the (correct, logical) pin math computed for
+/// that tap: a tap on Alton Rd ~26th St reverse-geocoded to
+/// Española Way ~14th St, ~12 blocks south, and a rejoined pin
+/// rendered at screen centre over ~25th St instead of its own
+/// ~14th St street. Proof: a least-squares fit of 9 Nominatim
+/// street latitudes against their screen-y in the 0.3.16
+/// map-0s screenshot gives tile size ~396 physical px and a
+/// grid centre at physical (609, 1366) — exactly the
+/// physical-as-logical geometry (240 logical tiles, centre tile
+/// top-left physical (451, 989)) — and a tile composite built
+/// with that geometry aligns landmark-for-landmark with the
+/// screenshot, while the correct-logical composite does not.
+/// On desktop the scale is 1.0, so physical == logical and the
+/// bug was invisible there — which is why every desktop check
+/// passed while Ramus showed the bias. The fix: divide by
+/// `Window::scale_factor()` here, and use this helper for EVERY
+/// window-size read (refresh_tiles and run_ui). A zero or
+/// negative scale (window not yet created) falls back to 1.0.
+pub fn logical_size_from_physical(width: f32, height: f32, scale: f32) -> (f32, f32) {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    (width / scale, height / scale)
+}
+
+/// The window's size in LOGICAL pixels — the units the Slint
+/// layout uses. Never use `ui.window().size()` directly for
+/// layout geometry: it is physical (see above).
+pub fn logical_window_size(ui: &AppWindow) -> (f32, f32) {
+    let size = ui.window().size();
+    logical_size_from_physical(size.width as f32, size.height as f32, ui.window().scale_factor())
+}
+
+/// The map is 3 columns wide, so a tile is window-width / 3.
+///
+/// v0.3.7 root cause of the 0.3.6 blank map (found by reading
+/// refresh_tiles against the Ramus 0.3.6 screenshots): the
+/// Slint tile Images bind their width/height to the
+/// `map-tile-px` property, but Rust wrote that property EXACTLY
+/// ONCE — in run_ui, before ui.run(), from ui.window().size().
+/// On Android the window/surface does not exist yet when
+/// android_main runs, so that size is 0x0 and map-tile-px was
+/// set to (0/3).max(1.0) = **1px** — and refresh_tiles NEVER
+/// wrote it again, even though it recomputed the correct
+/// tile_px from the live window size on every refresh and used
+/// it for the tiles' x/y positions. So every tile rendered as
+/// a 1x1px image at the right grid position: invisible, and the
+/// map showed only Theme.map-bg solid pink. The fetches
+/// SUCCEEDED (network was fine — reverse-geocode worked), so
+/// loading cleared and no failure state ever showed, which is
+/// exactly the Ramus 0.3.6 timeline: solid pink at 0s/7s/17s,
+/// byte-identical, no overlay, no failure, zoom labels changing.
+/// On desktop the bug was invisible: QUESTDROP_DESKTOP_SIZE
+/// sets the window to 480x900 BEFORE run_ui reads it, so the
+/// one-time write was the correct 160px. The fix: refresh_tiles
+/// writes map-tile-px from the LIVE window size on EVERY
+/// refresh (see below), and this helper falls back to the
+/// 480px-phone default (160px, the Slint property default)
+/// when the window is not yet sized, instead of 1px — so even
+/// the pre-run startup refresh builds a visible-sized grid.
+pub fn tile_px_for_window(win_w: f32) -> f32 {
+    if win_w < 100.0 {
+        160.0
+    } else {
+        // v0.3.25 dynamic highest resolution: cap the logical
+        // tile at 176px. The old win_w/3 stretched three 256px
+        // tiles across ANY screen — on a 1280-logical tablet
+        // that is a 427-logical / ~853-physical cell from a
+        // 256px source, hopelessly blurry. Capped, the tablet
+        // shows ~7.3 tiles across at phone-like label size and
+        // the supersample factor (tiles.rs) covers the physical
+        // pixels. Phones (win_w <= 528) are unchanged.
+        (win_w / 3.0).clamp(112.0, 176.0)
+    }
+}
+
+/// The centre (lat, lon, zoom) a tile-grid refresh is for,
+/// read under ONE lock acquisition.
+///
+/// v0.3.16 root cause of the 0.3.15 launch ANR (proven with a
+/// minimal repro + [boot] markers + strace): refresh_tiles
+/// called `grid_centre_fraction(state.lock().unwrap().centre_lat,
+/// state.lock().unwrap().centre_lon, state.lock().unwrap().zoom)`.
+/// The three `MutexGuard` temporaries live until the end of the
+/// enclosing call expression, so the first guard was still
+/// alive when the second `lock()` ran — `std::sync::Mutex` is
+/// not re-entrant, so the main thread deadlocked on itself
+/// before the first [tile] log, before `ui.run()`, and therefore
+/// before the NativeActivity window was ever added: on Android
+/// that is exactly "Input dispatching timed out (Application
+/// does not have a focused window)", and on desktop the same
+/// hang (main thread parked on a futex, X connected, zero
+/// output). The centred-grid math was innocent; the lock
+/// pattern was the bug. NEVER lock the same Mutex twice in one
+/// expression — read everything under one lock into locals
+/// first. The build script greps for the shape (two adjacent
+/// lines both containing `.lock().unwrap()` in src/).
+pub fn centre_for_grid(state: &Mutex<SharedState>) -> (f64, f64, u8) {
+    let s = state.lock().unwrap();
+    (s.centre_lat, s.centre_lon, s.zoom)
+}
+
+/// Refresh the map tile grid for the current centre/zoom.
+/// v0.3.6 rewrite of the v0.3.2 version. The v0.3.2 version
+/// rendered 9 tiles into 3 NON-SQUARE cells (160x300px on a
+/// 480x900 phone) with `image-fit: cover`, so each tile was
+/// scaled to cover the cell and cropped horizontally — each
+/// column showed only the centre slice of its tile at ~2.5x
+/// upscale, geographically discontinuous between columns,
+/// blurry, with a hard tone/sharpness step at every column
+/// boundary (the 0.3.5 seam at x~0.31). Grading is deterministic
+/// per pixel and could never explain it; the RENDER was the
+/// cause. Now the grid is sized to the real map rectangle —
+/// v0.3.15: 4 columns, `rows` rows of SQUARE tiles
+/// (`tile_grid_centred`), CENTRED on centre_lat/lon (the centre
+/// tile's top-left is win_w/2 - frac_x*tile_px, win_h/2 -
+/// frac_y*tile_px), drawn with `image-fit: fill` at exactly
+/// tile_px — so every column is the same zoom, the same size,
+/// the same source, AND the tiles agree with the pin math (the
+/// anchored 3-column grid is what made every pin's label ~2
+/// tiles off its rendered street in 0.3.14).
+/// The tiles live in a Slint `MapTile` model (layer A, and layer
+/// B during a zoom animation), not in nine fixed properties.
+///
+/// The v0.3.2 guarantees are kept:
+/// - cached tiles go up immediately, on the UI thread;
+/// - the rest fetch from a 3-WORKER POOL (bounded concurrency,
+///   OSM-friendly) over ONE shared client (tiles.rs), centre
+///   tile first, each tile swapping in the moment it arrives;
+/// - completion is tracked by TileLoadState.pending: the
+///   loading overlay is set BEFORE any fetch starts and is
+///   cleared ONLY when pending is empty AND no retry is owed
+///   (TileLoadState::is_loading) — it can never be cleared
+///   while a tile is still blank;
+/// - a refresh that ends with failures schedules ONE delayed
+///   re-refresh after 2s (budget 12 per view, ~30s of throttle
+///   window), so a throttled column is re-fetched until it
+///   lands, with the overlay up the whole time;
+/// - a fetch from an older refresh (stale generation) is
+///   dropped BEFORE it touches the load state, so it can
+///   never clear the new generation's loading flag;
+/// - the zoom animation scales the current tiles immediately,
+///   so a pinch / double-tap has an instant visible effect
+///   even before the new tiles arrive (v0.3.8: the old "Zoom N"
+///   label is gone with the top bar).
+/// slint::Image is not Send, so the GradedTiles (plain owned
+/// pixel data) cross the thread boundary and are converted to
+/// Slint images on the UI thread, inside the closures.
+/// Unused-import note: AtomicUsize/Ordering are kept for the
+/// worker-pool queue length bookkeeping below.
+fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(ui) = weak.upgrade() else { return };
+    // v0.3.6: the grid is sized to the REAL map rectangle.
+    // tile_px = window width / 3, rows cover the full height.
+    // v0.3.17: the size MUST be logical (see
+    // logical_window_size) — Window::size() is physical, and
+    // using it raw made every tile 1.69x too big on Android
+    // with the grid centre off-screen-centre, which is the
+    // 0.3.16 pin/label bias (label ~12 blocks south of tap).
+    let (win_w, win_h) = logical_window_size(&ui);
+    // v0.3.7: tile_px_for_window (160px fallback when the
+    // window is not yet sized), and — the actual regression
+    // fix — WRITE it to map-tile-px on EVERY refresh. The
+    // Slint tile Images bind width/height to that property;
+    // in 0.3.6 it was written once at startup from a 0-size
+    // Android window (1px), so all tiles rendered 1x1px and
+    // invisible while the fetches "succeeded". The property
+    // MUST always equal the tile_px used for the model x/y
+    // below, or the grid geometry and the rendered size drift
+    // apart again.
+    let tile_px = tile_px_for_window(win_w);
+    ui.set_map_tile_px(tile_px);
+    let rows = rows_for_height(win_h, tile_px);
+    // v0.3.25: dynamic columns (spare each side — fixes the
+    // right-edge pink strip) and the supersample factor this
+    // display's physical pixels need. The scale factor is the
+    // missing half of the blur: logical tile_px alone says
+    // nothing about how many physical pixels the cell covers.
+    let cols = cols_for_width(win_w, tile_px);
+    let scale = ui.window().scale_factor();
+    let factor = supersample_factor(tile_px, scale, state.lock().unwrap().zoom);
+    // v0.3.15 CENTRED grid: the centre tile's top-left corner
+    // in logical px, so the centre lat/lon sits exactly at the
+    // screen centre (fractional tile offset included) and the
+    // tiles agree with the pin math. The visible height in
+    // tiles (win_h / tile_px) is what the pin math uses — NOT
+    // `rows` (spare rows hang above/below the visible area).
+    // v0.3.16: read the centre under ONE lock (centre_for_grid).
+    // The 0.3.15 code passed three separate `state.lock()` calls
+    // as arguments to grid_centre_fraction and deadlocked the
+    // main thread on itself (see centre_for_grid) — the app
+    // never reached ui.run() and ANR'd on the splash.
+    let (centre_lat, centre_lon, centre_zoom) = centre_for_grid(&state);
+    let (frac_x, frac_y) = grid_centre_fraction(centre_lat, centre_lon, centre_zoom);
+    let centre_tile_x = win_w / 2.0 - frac_x as f32 * tile_px;
+    let centre_tile_y = win_h / 2.0 - frac_y as f32 * tile_px;
+    let visible_height_tiles = if tile_px > 0.0 { win_h / tile_px } else { 5.625 };
+    let visible_width_tiles = if tile_px > 0.0 { win_w / tile_px } else { 3.0 };
+    let (lat, lon, zoom, generation, target_b) = {
+        let mut s = state.lock().unwrap();
+        s.tile_generation += 1;
+        // Moving the map resets the auto-retry budget for the new view.
+        if s.last_tile_centre != (s.centre_lat, s.centre_lon, s.zoom) {
+            s.last_tile_centre = (s.centre_lat, s.centre_lon, s.zoom);
+            s.tile_load.attempts = 0;
+        }
+        s.tile_rows = rows;
+        s.tile_cols = cols;
+        s.tile_px = tile_px;
+        s.tile_centre_x_px = centre_tile_x;
+        s.tile_centre_y_px = centre_tile_y;
+        s.map_visible_width_tiles = visible_width_tiles;
+        s.map_visible_height_tiles = visible_height_tiles;
+        s.tile_factor = factor;
+        (s.centre_lat, s.centre_lon, s.zoom, s.tile_generation, s.zoom_animating)
+    };
+    let grid = tile_grid_centred_cols(lat, lon, zoom, rows, cols);
+    let cells = grid.len();
+    // v0.3.7: log the refresh geometry (visible in logcat /
+    // desktop stderr) so a future blank map can be told apart
+    // from a fetch failure at a glance: if tile_px is 1px the
+    // property write above is broken again; if misses is 0 the
+    // grid came from cache. v0.3.15: the centred-grid geometry
+    // is logged too, so a future pin/label mismatch can be
+    // told apart from a fetch failure at a glance.
+    eprintln!(
+        "[tile] refresh zoom={zoom} rows={rows} cols={cols} tile_px={tile_px} scale={scale} factor={factor} win={win_w}x{win_h} cells={cells} centre_frac=({frac_x:.3},{frac_y:.3}) centre_tile=({centre_tile_x:.1},{centre_tile_y:.1}) visible={visible_width_tiles:.2}x{visible_height_tiles:.2}"
+    );
+    // Build the target layer's model: cached tiles go up
+    // immediately; misses keep the previous image at that cell
+    // (or blank when the grid size changed), so a pan never
+    // flashes the whole map pink.
+    let blank = blank_tile().to_slint_image();
+    let old_model = if target_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
+    let old_len = old_model.row_count();
+    let mut images: Vec<slint::Image> = Vec::with_capacity(cells);
+    let mut misses: Vec<(usize, u32, u32)> = Vec::new();
+    for (i, (x, y)) in grid.iter().enumerate() {
+        let cached = {
+            let s = state.lock().unwrap();
+            cached_tile(&s, zoom, *x, *y, factor)
+        };
+        match cached {
+            Some(tile) => images.push(tile.to_slint_image()),
+            None => {
+                misses.push((i, *x, *y));
+                // v0.3.23: a miss shows a SCALED-UP lower-zoom
+                // tile when one is cached (the parent at zoom-1,
+                // correct quadrant, 2x nearest-neighbour) — the
+                // Google/Apple Maps placeholder — falling back
+                // to the previous layer's image at that cell, and
+                // only then to blank. The map never sits blank
+                // while the real tile loads, and there is NO
+                // loading overlay at all any more (v0.3.23
+                // removed it entirely). The placeholder is never
+                // stored as the child tile; the real tile still
+                // fetches and swaps in when ready.
+                let placeholder = {
+                    let s = state.lock().unwrap();
+                    if zoom > 0 {
+                        // Parent at the same factor, so a
+                        // supersampled cell's placeholder is a
+                        // 512 quadrant, not a blurry 256.
+                        cached_tile(&s, zoom - 1, x / 2, y / 2, factor)
+                            .or_else(|| cached_tile(&s, zoom - 1, x / 2, y / 2, 1))
+                            .map(|parent| upscale_parent_tile(&parent, *x, *y))
+                    } else {
+                        None
+                    }
+                };
+                let prev = if old_len == cells {
+                    old_model.row_data(i).map(|t| t.image)
+                } else {
+                    None
+                };
+                images.push(
+                    placeholder
+                        .map(|t| t.to_slint_image())
+                        .or(prev)
+                        .unwrap_or_else(|| blank.clone()),
+                );
+            }
+        }
+    }
+    let model = build_tile_model(images, tile_px, rows, cols, centre_tile_x, centre_tile_y);
+    if target_b {
+        ui.set_map_tiles_b(model);
+    } else {
+        ui.set_map_tiles_a(model);
+    }
+    // v0.3.2: the load state is started from the pending set —
+    // it drives retries and the failure card only. v0.3.23:
+    // there is NO loading UI any more — "Loading map..." was
+    // removed entirely, so no flag is set here at all. Tiles
+    // simply appear as they arrive; misses show a scaled-up
+    // parent tile (above) until the real one lands.
+    {
+        let mut s = state.lock().unwrap();
+        let miss_idx: Vec<usize> = misses.iter().map(|(i, _, _)| *i).collect();
+        s.tile_load.start(&miss_idx);
+    }
+    // v0.3.8: no zoom label any more — the top bar (and its
+    // "Zoom N" label) is gone; zoom is pinch / double-tap only.
+    // v0.3.3: a new refresh clears the failure state — the
+    // failed tiles are being fetched again, so "tap to
+    // retry" must not sit over a live load.
+    ui.set_map_load_failed(false);
+    // v0.3.23: persist the last view (throttled to one write
+    // per 2s) so reopening the app restores this exact centre
+    // and zoom from the disk cache — Google/Apple Maps style.
+    {
+        let mut s = state.lock().unwrap();
+        // v0.3.25: 500ms, not 2s — pan then immediately close
+        // must still restore where the person actually left off.
+        if s.last_view_saved_at.elapsed() >= std::time::Duration::from_millis(500) {
+            s.last_view_saved_at = std::time::Instant::now();
+            let (la, lo, z) = (s.centre_lat, s.centre_lon, s.zoom);
+            std::thread::spawn(move || save_last_view(la, lo, z));
+        }
+    }
+    if misses.is_empty() {
+        // Nothing to fetch: a layer-B refresh completes at
+        // once (crossfade the zoom in), a layer-A refresh is
+        // done (prefetch the neighbouring zooms).
+        if target_b {
+            finish_zoom_swap(weak.clone(), state.clone(), generation);
+        } else {
+            prefetch_tiles(weak.clone(), state.clone());
+        }
+        return;
+    }
+    // Centre tile first, then its neighbours — the middle of the
+    // map must never wait behind an edge tile. v0.3.15: 4
+    // columns, centre tile at col 2.
+    misses.sort_by_key(|(i, _, _)| {
+        let (r, c) = (i / cols, i % cols);
+        ((r as i32 - rows as i32 / 2).abs() + (c as i32 - cols as i32 / 2).abs(), *i)
+    });
+    // v0.3.2: a worker pool pulls misses from a shared queue.
+    // Three concurrent fetches on one shared client is what OSM
+    // tolerated; nine parallel threads with nine fresh clients
+    // is what got the right column throttled in 0.3.0/0.3.1.
+    // v0.3.23: 6 workers on one shared client (8 idle
+    // connections) — the pool is bigger, but there is still
+    // exactly ONE client and one connection pool, so the burst
+    // is 6 requests on warm connections, not 6 handshakes.
+    // Combined with the disk cache (most revisits fetch
+    // nothing) and the parallel prefetch, a pan or zoom fills
+    // in noticeably faster than the 3-worker version.
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(misses)));
+    let workers = 6.min(queue.lock().unwrap().len());
+    for _ in 0..workers {
+        let w2 = weak.clone();
+        let s2 = state.clone();
+        let q2 = queue.clone();
+        std::thread::spawn(move || loop {
+            let next = {
+                let mut q = q2.lock().unwrap();
+                q.pop_front()
+            };
+            let Some((i, x, y)) = next else { break };
+            // Disk cache first (smart cache): a revisit or
+            // relaunch composites from disk with no network.
+            let fetched = cached_display_tile(zoom, x, y, factor)
+                .or_else(|| fetch_display_tile(zoom, x, y, factor));
+            let ok = fetched.is_some();
+            // Clone per tile: the worker loop runs many times,
+            // and the event-loop closure moves its captures.
+            let w3 = w2.clone();
+            let s3 = s2.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = w3.upgrade() else { return };
+                // Stale generation? Drop it BEFORE touching the
+                // load state — a stale completion must never
+                // clear the new generation's pending set.
+                {
+                    let st = s3.lock().unwrap();
+                    if st.tile_generation != generation {
+                        return;
+                    }
+                }
+                let tile = match fetched {
+                    Some(t) => {
+                        let mut st = s3.lock().unwrap();
+                        store_tile(&mut st, zoom, x, y, factor, t.clone());
+                        t
+                    }
+                    // A tile that still fails after retries is
+                    // shown blank — but NOT cached, so the next
+                    // refresh tries the network again.
+                    None => blank_tile(),
+                };
+                // v0.3.15: the swapped-in tile keeps the
+                // centred-grid geometry from state (same
+                // centre-tile origin as build_tile_model), or
+                // it would jump a tile sideways from its
+                // neighbours.
+                let (rows_g, cols_g, cx_g, cy_g) = {
+                    let st = s3.lock().unwrap();
+                    (st.tile_rows, st.tile_cols, st.tile_centre_x_px, st.tile_centre_y_px)
+                };
+                set_tile_in_model(&ui, target_b, i, tile.to_slint_image(), tile_px, rows_g, cols_g, cx_g, cy_g);
+                // Record the completion and decide, under one
+                // lock, whether this refresh is done and whether
+                // a retry is owed. Only the worker that empties
+                // `pending` can schedule the delayed retry, so
+                // exactly one is ever scheduled per refresh.
+                let schedule_retry = {
+                    let mut st = s3.lock().unwrap();
+                    st.tile_load.complete(i, ok);
+                    if st.tile_load.should_retry() {
+                        st.tile_load.attempts += 1;
+                        st.tile_load.retry_scheduled = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if schedule_retry {
+                    ui.set_map_load_failed(false);
+                    let w4 = w3.clone();
+                    let s4 = s3.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(2000));
+                        let _ = slint::invoke_from_event_loop(move || {
+                            refresh_tiles(w4, s4);
+                        });
+                    });
+                } else {
+                    // v0.3.3: when the budget is spent with
+                    // tiles still missing, show the FAILURE
+                    // state (tap to retry) — v0.3.23 removed
+                    // the loading overlay entirely, so there is
+                    // no loading flag to clear any more; the
+                    // load state now only drives the failure
+                    // card and the retry. The failed tiles are
+                    // NOT cached, so that retry (or any
+                    // pan/zoom/open) fetches them again.
+                    let (loading, failed) = {
+                        let st = s3.lock().unwrap();
+                        (st.tile_load.is_loading(), st.tile_load.is_failed())
+                    };
+                    ui.set_map_load_failed(failed);
+                    if failed {
+                        eprintln!(
+                            "[tile] load FAILED after {} attempts; failed grid indices {:?} — tap to retry",
+                            TILE_RETRY_BUDGET,
+                            {
+                                let st = s3.lock().unwrap();
+                                st.tile_load.failed_indices()
+                            }
+                        );
+                        // v0.3.6: a failed layer-B refresh must
+                        // not strand the zoom animation — scale
+                        // back to 1.0 and let the failure state
+                        // (tap to retry) own the map.
+                        if target_b {
+                            reset_zoom_animation(&ui, &s3);
+                        }
+                    } else if !loading {
+                        // Refresh fully done (pending empty, no
+                        // retry owed): layer B crossfades the
+                        // zoom in; layer A prefetches the
+                        // neighbouring zooms for the next tap.
+                        if target_b {
+                            finish_zoom_swap(w3.clone(), s3.clone(), generation);
+                        } else {
+                            prefetch_tiles(w3.clone(), s3.clone());
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The scale factor for an animated zoom (v0.3.6): 2x per zoom
+/// step, measured from the zoom the animation STARTED at. Pure
+/// helper, unit-tested — a second step mid-animation must
+/// compound from the start (15 -> 17 = 4.0), never from the
+/// already-scaled layer.
+pub fn zoom_transition_scale(start_zoom: u8, new_zoom: u8) -> f32 {
+    2f32.powi(new_zoom as i32 - start_zoom as i32)
+}
+
+/// Start an animated zoom to `new_zoom` (v0.3.6). The 0.3.5
+/// zoom was a discrete jump — label flips, tiles swap in one
+/// step, and every step landed on a partly-blurry map, which is
+/// what read as "a navigator from early 2000x". Now the current
+/// tiles SCALE (2x per zoom step, measured from the zoom the
+/// animation started at) while the new zoom's tiles load into
+/// layer B and crossfade in — the view never jumps. A second
+/// zoom step mid-animation compounds from the animation start,
+/// never from the already-scaled layer. Pinch steps route
+/// through here too, so a pinch animates exactly like a
+/// double-tap zoom (v0.3.8: the + / - buttons are gone).
+/// Live continuous pinch scaling is NOT implemented — pinch
+/// still maps to whole zoom steps (map::pinch_target_zoom), and
+/// Ramus has no pinch command, so pinch still needs a real-phone
+/// test (see README v0.3.6).
+/// v0.3.23: stop any inertial fling and clear the pan offset.
+/// A new press, drag, pinch, zoom, or recentre cancels the
+/// fling — the finger (or the programmatic move) always wins
+/// over the glide, and the map must never keep sliding after
+/// the user grabbed it again.
+fn cancel_fling(ui: &AppWindow, state: &Arc<Mutex<SharedState>>) {
+    let mut st = state.lock().unwrap();
+    if st.fling.is_some() {
+        st.fling = None;
+        ui.set_map_pan_offset_x(0.0);
+        ui.set_map_pan_offset_y(0.0);
+    }
+}
+
+/// v0.3.23: commit the accumulated pixel offset into the centre.
+/// The Slint layer shows the offset; this moves the real centre
+/// by the same fraction of the map, re-pins, refreshes tiles, and
+/// zeroes the offset — so the map never visibly jumps when the
+/// commit happens. Called when the offset passes half a tile
+/// (~80px) or when a drag/fling ends.
+fn commit_pan_offset(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(ui) = weak.upgrade() else { return };
+    let (ox, oy) = {
+        let st = state.lock().unwrap();
+        match st.fling {
+            Some(f) => (f.ox, f.oy),
+            None => (0.0, 0.0),
+        }
+    };
+    if ox == 0.0 && oy == 0.0 {
+        return;
+    }
+    let (win_w, win_h) = logical_window_size(&ui);
+    {
+        let mut st = state.lock().unwrap();
+        if let Some(f) = st.fling.as_mut() {
+            f.ox = 0.0;
+            f.oy = 0.0;
+        }
+        // Same centred pan as on_pan_map_by: the fractions are
+        // of the visible rectangle (map_visible_height_tiles
+        // tall), so the commit lands exactly where the layer
+        // already shows.
+        let visible_w = st.map_visible_width_tiles as f64;
+        let visible = st.map_visible_height_tiles as f64;
+        let (lat, lon) = pan_centre_by_fraction_centred_sized(
+            st.centre_lat,
+            st.centre_lon,
+            st.zoom,
+            visible_w,
+            visible,
+            ox as f64 / win_w as f64,
+            oy as f64 / win_h as f64,
+        );
+        st.centre_lat = lat;
+        st.centre_lon = lon;
+    }
+    ui.set_map_pan_offset_x(0.0);
+    ui.set_map_pan_offset_y(0.0);
+    set_pin_ui(&ui, &state.lock().unwrap());
+    refresh_tiles(weak, state);
+}
+
+/// v0.3.23: start a fling from the recent pan-moved samples.
+/// Velocity is the displacement over the last ~120ms of samples;
+/// below 200 px/s it is not a fling (the map just stops). Above
+/// 4000 px/s it is clamped (a violent flick must not fling the
+/// map across the continent). The step chain decays the velocity
+/// ~6% per 16ms frame and commits the centre at the half-tile
+/// threshold, exactly like a drag commit.
+/// v0.3.24: the velocity comes from the pure fling_velocity
+/// helper, which divides by a fixed 0.15s window when the sample
+/// timestamps are bunched (see its note) — the Ramus 0.3.23
+/// no-glide was a fast 200ms CLI swipe whose moved events
+/// arrived coalesced, so the span was near zero and the old
+/// inline code returned early with no fling at all.
+fn start_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(ui) = weak.upgrade() else { return };
+    let (vx, vy) = {
+        let mut st = state.lock().unwrap();
+        let now = std::time::Instant::now();
+        st.pan_samples.retain(|(t, _, _)| now.duration_since(*t).as_millis() < 150);
+        let samples: Vec<(std::time::Instant, f32, f32)> = st.pan_samples.iter().copied().collect();
+        st.pan_samples.clear();
+        let Some(v) = fling_velocity(&samples) else { return };
+        v
+    };
+    let speed = (vx * vx + vy * vy).sqrt();
+    if speed < 200.0 {
+        return;
+    }
+    let clamp = 4000.0 / speed.max(1.0);
+    let (vx, vy) = if speed > 4000.0 { (vx * clamp, vy * clamp) } else { (vx, vy) };
+    {
+        let mut st = state.lock().unwrap();
+        let now = std::time::Instant::now();
+        st.fling = Some(FlingAnim { vx, vy, last: now, ox: 0.0, oy: 0.0, started: now });
+    }
+    eprintln!("[pan] fling start vx={vx:.0} vy={vy:.0} speed={speed:.0} px/s");
+    ui.set_map_pan_offset_x(0.0);
+    ui.set_map_pan_offset_y(0.0);
+    step_fling(weak, state);
+}
+
+/// v0.3.23: one fling step. Decays the velocity ~6% per 16ms
+/// frame (frame-rate independent: 0.94^(dt/16ms)), advances the
+/// offset, and commits the centre at the half-tile threshold
+/// (~80px). Stops when the speed drops under 30 px/s or after
+/// 1.5s, committing any remainder — the map glides and settles,
+/// never jumps. The chain reads the live fling from state, so a
+/// cancel (or a newer fling) stops it on the next step.
+fn step_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(ui) = weak.upgrade() else { return };
+    // `started` is the chain identity: the timer below only
+    // continues while the live fling still carries this instant.
+    // A cancel (or a newer fling) replaces it, and the old chain
+    // stops on its next step instead of fighting the new one.
+    let (done, started) = {
+        let mut st = state.lock().unwrap();
+        let Some(f) = st.fling.as_mut() else { return };
+        let now = std::time::Instant::now();
+        let dt_ms = now.duration_since(f.last).as_millis() as f32;
+        let dt = (dt_ms / 1000.0).max(0.001);
+        let started = f.started;
+        f.last = now;
+        // Frame-rate independent decay: 0.94 per 16ms frame.
+        let decay = 0.94f32.powf(dt_ms / 16.0);
+        f.vx *= decay;
+        f.vy *= decay;
+        f.ox += f.vx * dt;
+        f.oy += f.vy * dt;
+        let speed = (f.vx * f.vx + f.vy * f.vy).sqrt();
+        // Done when the glide has decayed below 30 px/s. The
+        // decay guarantees this within ~1.5s even for a clamped
+        // 4000 px/s start (0.94^n < 30/4000 at n ~= 78 frames).
+        (speed < 30.0, started)
+    };
+    // Commit at the half-tile threshold so a long fling re-tiles
+    // smoothly instead of jumping at the end.
+    {
+        let (ox, oy) = {
+            let st = state.lock().unwrap();
+            match st.fling {
+                Some(f) => (f.ox, f.oy),
+                None => (0.0, 0.0),
+            }
+        };
+        // Half the current tile (80px at the 160px phone tile,
+        // 88px at the 176px cap) — was hardcoded 80.
+        let half_tile = state.lock().unwrap().tile_px / 2.0;
+        if ox.abs() > half_tile || oy.abs() > half_tile {
+            commit_pan_offset(weak.clone(), state.clone());
+        } else {
+            ui.set_map_pan_offset_x(ox);
+            ui.set_map_pan_offset_y(oy);
+        }
+    }
+    if done {
+        // Settle: commit the remainder and clear the fling.
+        commit_pan_offset(weak.clone(), state.clone());
+        let mut st = state.lock().unwrap();
+        st.fling = None;
+        ui.set_map_pan_offset_x(0.0);
+        ui.set_map_pan_offset_y(0.0);
+        return;
+    }
+    let w2 = weak.clone();
+    let s2 = state.clone();
+    slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+        let current = s2.lock().unwrap().fling.map(|f| f.started);
+        if current == Some(started) {
+            step_fling(w2, s2);
+        }
+    });
+}
+
+/// Pure fling-velocity helper (unit-tested): from a list of
+/// (time, dx, dy) samples, the velocity in px/s. When the samples
+/// span a trustworthy window (>= 2 samples over >= 50ms) the
+/// velocity is displacement / span. When they do not — the moved
+/// events arrived bunched or coalesced into one, which is what
+/// Android MotionEvent batching and the Ramus CLI swipe do — the
+/// velocity is displacement / a fixed 0.15s window instead: the
+/// samples were all retained from the last 150ms, so that is the
+/// window they came from. A genuinely fast flick still qualifies
+/// (382px in a burst is ~2546 px/s); a genuinely slow drag does
+/// not (its last-150ms displacement stays small). Returns None
+/// only when there are no samples at all.
+pub fn fling_velocity(samples: &[(std::time::Instant, f32, f32)]) -> Option<(f32, f32)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let dx: f32 = samples.iter().map(|(_, x, _)| x).sum();
+    let dy: f32 = samples.iter().map(|(_, _, y)| y).sum();
+    let dt = if samples.len() >= 2 {
+        let (t0, _, _) = samples[0];
+        let (t1, _, _) = samples[samples.len() - 1];
+        let span = t1.duration_since(t0).as_secs_f32();
+        if span >= 0.05 { span } else { 0.15 }
+    } else {
+        0.15
+    };
+    Some((dx / dt, dy / dt))
+}
+
+fn animate_zoom_to(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, new_zoom: u8) {
+    let Some(ui) = weak.upgrade() else { return };
+    cancel_fling(&ui, &state);
+    let scale = {
+        let mut st = state.lock().unwrap();
+        if new_zoom == st.zoom {
+            return;
+        }
+        if !st.zoom_animating {
+            st.zoom_anim_start = st.zoom;
+            st.zoom_animating = true;
+        }
+        st.zoom = new_zoom;
+        zoom_transition_scale(st.zoom_anim_start, new_zoom)
+    };
+    ui.set_zoom_scale_a(scale);
+    ui.set_tiles_b_opacity(0.0);
+    set_pin_ui(&ui, &state.lock().unwrap());
+    refresh_tiles(weak, state);
+}
+
+/// Start an animated recentre to (to_lat, to_lon) (v0.3.22).
+/// The centre glides there over CENTRE_ANIM_MS (300ms) on a
+/// smoothstep curve instead of jumping — Yaro's real-phone
+/// complaint was that the map "teleports between places
+/// instead of nicely smoothly moving in between". Callers
+/// capture the old centre, apply the new centre to state, then
+/// put the old centre back and call this: the animation walks
+/// the state from old to new, so the pin (already at the new
+/// lat/lon) slides into view with the map instead of appearing
+/// at the centre of a jumped frame. A no-op when the target
+/// equals the current centre (a pin-less rejoin, which resets
+/// to the default centre the map may already sit on). A new
+/// call replaces an in-flight animation — the step function
+/// reads the CURRENT animation from state, so the old chain
+/// stops on its next step when it finds it has been replaced.
+/// A drag cancels it outright (see on_pan_map_by): the finger
+/// always wins over a programmatic move.
+fn start_centre_anim(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, to_lat: f64, to_lon: f64) {
+    if let Some(ui) = weak.upgrade() {
+        cancel_fling(&ui, &state);
+    }
+    {
+        let mut st = state.lock().unwrap();
+        if (st.centre_lat - to_lat).abs() < 1e-12 && (st.centre_lon - to_lon).abs() < 1e-12 {
+            st.centre_anim = None;
+            return;
+        }
+        let from = (st.centre_lat, st.centre_lon);
+        st.centre_anim = Some(CentreAnim {
+            from_lat: from.0,
+            from_lon: from.1,
+            to_lat,
+            to_lon,
+            started: std::time::Instant::now(),
+            duration_ms: CENTRE_ANIM_MS,
+        });
+    }
+    step_centre_anim(weak, state);
+}
+
+/// One step of an animated recentre (v0.3.22). Reads the live
+/// animation from state, eases the centre along its line, and
+/// — unless this is the last step — schedules the next one
+/// 16ms out on the event loop. The chain stops by itself when
+/// the animation is gone (finished, cancelled by a drag, or
+/// replaced by a newer one: the `started` instant no longer
+/// matches). Each step re-pins and refreshes tiles, so the
+/// tiles glide with the centre — the same refresh a drag does
+/// per moved event, so the cost is the cost of panning.
+fn step_centre_anim(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(ui) = weak.upgrade() else { return };
+    let (done, started) = {
+        let mut st = state.lock().unwrap();
+        let Some(anim) = st.centre_anim else { return };
+        let elapsed = anim.started.elapsed().as_millis() as f64;
+        let t = (elapsed / anim.duration_ms as f64).min(1.0);
+        let e = smoothstep(t);
+        let (lat, lon) = lerp_centre((anim.from_lat, anim.from_lon), (anim.to_lat, anim.to_lon), e);
+        st.centre_lat = lat;
+        st.centre_lon = lon;
+        let done = t >= 1.0;
+        if done {
+            st.centre_anim = None;
+        }
+        (done, anim.started)
+    };
+    set_pin_ui(&ui, &state.lock().unwrap());
+    refresh_tiles(weak.clone(), state.clone());
+    if !done {
+        let w2 = weak.clone();
+        let s2 = state.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            // A newer animation (or a drag cancel) replaced
+            // this one: its `started` no longer matches, so
+            // this chain stops instead of fighting it.
+            let current = s2.lock().unwrap().centre_anim.map(|a| a.started);
+            if current == Some(started) {
+                step_centre_anim(w2, s2);
+            }
+        });
+    }
+}
+
+/// Undo an in-flight zoom animation without swapping layers
+/// (v0.3.6): the new zoom's tiles failed to load, so the old
+/// layer scales back to 1.0 and the failure state owns the map.
+fn reset_zoom_animation(ui: &AppWindow, state: &Arc<Mutex<SharedState>>) {
+    let mut st = state.lock().unwrap();
+    if st.zoom_animating {
+        st.zoom_animating = false;
+        st.zoom_anim_start = st.zoom;
+        ui.set_zoom_scale_a(1.0);
+        ui.set_tiles_b_opacity(0.0);
+    }
+}
+
+/// Crossfade a finished layer-B refresh into view (v0.3.6):
+/// B's opacity animates 0 -> 1 over the scaled A layer (the
+/// Slint `tiles-b-opacity` property animates ~250ms), then A
+/// takes B's tiles under the opaque B layer and the scale
+/// resets to 1.0 — B and A hold identical tiles at that point,
+/// so neither step is visible — then B fades out. Generation
+/// is re-checked at every step: a newer refresh (a pan during
+/// the zoom) cancels the swap, so a stale layer can never
+/// overwrite the current view.
+fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, generation: u64) {
+    let Some(ui) = weak.upgrade() else { return };
+    {
+        let st = state.lock().unwrap();
+        if st.tile_generation != generation || !st.zoom_animating {
+            return;
+        }
+    }
+    ui.set_tiles_b_opacity(1.0);
+    let w2 = weak.clone();
+    let s2 = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = w2.upgrade() else { return };
+            {
+                let mut st = s2.lock().unwrap();
+                if st.tile_generation != generation || !st.zoom_animating {
+                    return;
+                }
+                st.zoom_animating = false;
+                st.zoom_anim_start = st.zoom;
+            }
+            // A takes B's tiles as a FRESH model, so later B
+            // updates never touch A; the scale resets to 1.0
+            // under the opaque B layer.
+            let b_tiles: Vec<MapTile> = ui.get_map_tiles_b().iter().collect();
+            ui.set_map_tiles_a(ModelRc::new(VecModel::from(b_tiles)));
+            ui.set_zoom_scale_a(1.0);
+            prefetch_tiles(w2.clone(), s2.clone());
+            let w3 = w2.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w3.upgrade() {
+                        ui.set_tiles_b_opacity(0.0);
+                    }
+                });
+            });
+        });
+    });
+}
+
+/// Prefetch the tiles the next move is likely to need (v0.3.6,
+/// extended in v0.3.23): after a view loads, fetch on background
+/// threads — the same-zoom RING around the current grid (one tile
+/// out on every side, so a pan already has its tiles) plus the
+/// same grid at zoom-1 and zoom+1 (so the next pinch/double-tap
+/// swaps to cached tiles instead of fetching). One attempt per
+/// tile, never retried, never touches the UI — prefetch must
+/// never steal the retry budget (and there is no loading overlay
+/// to set any more). v0.3.23: 3 workers pull from a shared
+/// queue in parallel instead of one sequential thread, and the
+/// ring is new — the old version only prefetched zoom+-1, so a
+/// pan to fresh ground always fetched cold. Skipped when the
+/// in-memory cache is already nearly full.
+fn prefetch_tiles(_weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let (lat, lon, zoom, rows, cols, factor) = {
+        let s = state.lock().unwrap();
+        (s.centre_lat, s.centre_lon, s.zoom, s.tile_rows, s.tile_cols, s.tile_factor)
+    };
+    if state.lock().unwrap().tile_cache.len() > 64 {
+        return;
+    }
+    // v0.3.25: prefetch DISPLAY tiles at the current factor, so
+    // a pan/zoom lands on sharp composites, not 256 singles that
+    // then have to be replaced. Targets carry their factor.
+    let mut targets: Vec<(u8, u32, u32, u32)> = Vec::new();
+    let add = |targets: &mut Vec<(u8, u32, u32, u32)>, z: u8, x: u32, y: u32, f: u32| {
+        if cached_tile(&state.lock().unwrap(), z, x, y, f).is_none()
+            && !targets.contains(&(z, x, y, f))
+        {
+            targets.push((z, x, y, f));
+        }
+    };
+    // Same-zoom ring: one tile out on every side of the current
+    // grid (rows+2 x cols+2 covers the ring; current cells are
+    // already cached so add() skips them).
+    for (x, y) in tile_grid_centred_cols(lat, lon, zoom, rows + 2, cols + 2) {
+        add(&mut targets, zoom, x, y, factor);
+    }
+    for z in [zoom.saturating_sub(1), zoom.saturating_add(1)] {
+        if z < 3 || z > 19 || z == zoom {
+            continue;
+        }
+        // The factor a zoom step will need is the same physical
+        // cell size, except zoom 19 can never supersample.
+        let f = if z >= 19 { 1 } else { factor };
+        for (x, y) in tile_grid_centred_cols(lat, lon, z, rows, cols) {
+            add(&mut targets, z, x, y, f);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(targets)));
+    let workers = 3.min(queue.lock().unwrap().len());
+    for _ in 0..workers {
+        let s2 = state.clone();
+        let q2 = queue.clone();
+        std::thread::spawn(move || loop {
+            let next = {
+                let mut q = q2.lock().unwrap();
+                q.pop_front()
+            };
+            let Some((z, x, y, f)) = next else { break };
+            if s2.lock().unwrap().tile_cache.len() >= MAX_MEMORY_TILES {
+                break;
+            }
+            if cached_tile(&s2.lock().unwrap(), z, x, y, f).is_some() {
+                continue;
+            }
+            // Disk first (cached_display_tile), network only on
+            // a real miss — prefetch must not re-download what
+            // the smart cache already holds.
+            let tile = cached_display_tile(z, x, y, f)
+                .or_else(|| fetch_display_tile(z, x, y, f));
+            if let Some(tile) = tile {
+                store_tile(&mut s2.lock().unwrap(), z, x, y, f, tile);
+            }
+        });
+    }
+}
+
+/// Create the window, wire every callback, load the first tiles,
+/// and run the native event loop. Called from main() on desktop
+/// and from android_main() on Android.
+/// v0.3.14: the exact log line the search focus proof
+/// writes (logcat on Android, stderr on desktop). Kept as a
+/// pure function so the format is pinned by a test and the
+/// Ramus tester can grep for one stable string:
+/// `[focus] search has-focus=true query_len=5` means the tap
+/// landed focus on the search TextInput; `has-focus=false`
+/// (or no line at all) after a tap on the bar means Slint
+/// focus is elsewhere and typing will strand in the IME
+/// composing buffer, as in Ramus 0.3.13.
+pub fn search_focus_log_line(focused: bool, query_len: usize) -> String {
+    format!("[focus] search has-focus={focused} query_len={query_len}")
+}
+
+/// Load a room into the UI and land on the map (v0.3.25: the
+/// ONE room-loading path — pairing code, pasted link, and a
+/// tapped share link via incoming intent all end here, so they
+/// can never drift apart). Restores or explicitly clears the
+/// pin, animates the recentre, collapses the sheet.
+fn load_room_into_ui(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    loaded: Room,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    ui.set_sender(loaded.sender_name.clone().into());
+    ui.set_partner(loaded.partner_name.clone().into());
+    ui.set_avatar_initial(avatar_initial_for(&loaded.sender_name).into());
+    if let Some(p) = &loaded.partner_photo_path {
+        ui.set_photo_path(p.clone().into());
+    }
+    ui.set_room_banner(loaded.banner().into());
+    set_sent_quests(&ui, &Some(loaded.clone()));
+    let new_centre = {
+        let mut st = state.lock().unwrap();
+        let old = (st.centre_lat, st.centre_lon);
+        match restore_room_pin_state(&mut st, &loaded) {
+            Some(l) => ui.set_location_label(l.into()),
+            None => ui.set_location_label("".into()),
+        }
+        let new = (st.centre_lat, st.centre_lon);
+        st.centre_lat = old.0;
+        st.centre_lon = old.1;
+        set_pin_ui(&ui, &st);
+        st.room = Some(loaded.clone());
+        // The press that opened the room releases onto the map;
+        // swallow that one pin-drop (see suppress_pin_until).
+        st.suppress_pin_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
+        new
+    };
+    refresh_tiles(weak.clone(), state.clone());
+    start_centre_anim(weak.clone(), state.clone(), new_centre.0, new_centre.1);
+    ui.set_toast(loaded.banner().into());
+    ui.set_sheet_expanded(false);
+    ui.set_screen(2);
+}
+
+/// Check for an incoming share-link intent and load its room
+/// (v0.3.25). Called once at launch and polled every 500ms,
+/// because android-activity has no NewIntent event — a link
+/// tapped while the app runs arrives via QuestDropActivity's
+/// setIntent and shows up here as a changed data URI. The same
+/// URI is never loaded twice.
+fn check_incoming_link(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let Some(uri) = current_intent_uri() else { return };
+    {
+        let mut st = state.lock().unwrap();
+        if st.last_intent_uri.as_deref() == Some(uri.as_str()) {
+            return;
+        }
+        st.last_intent_uri = Some(uri.clone());
+    }
+    if let Some(room) = room_from_intent_uri(Some(&uri)) {
+        eprintln!("[link] incoming share link -> room {}", room.code);
+        let dir = default_data_dir();
+        let _ = save_room(&dir, &room);
+        load_room_into_ui(weak, state, room);
+    }
+}
+
+pub fn run_ui() {
+    let ui = AppWindow::new().expect("create AppWindow");
+    // Desktop visual checks only: open the window at a phone
+    // size (e.g. QUESTDROP_DESKTOP_SIZE=480x900). On Android the
+    // variable is never set, so the system window size applies.
+    if let Ok(size) = std::env::var("QUESTDROP_DESKTOP_SIZE") {
+        if let Some((w, h)) = size.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                ui.window().set_size(slint::LogicalSize::new(w, h));
+            }
+        }
+    }
+    let state = Arc::new(Mutex::new(SharedState::default()));
+    let weak = ui.as_weak();
+
+    // v0.3.23: restore the last view from the disk cache —
+    // Google/Apple Maps style: reopening the app returns to
+    // exactly where you left off, and the cached tiles for
+    // that area (preloaded below) render immediately, before
+    // any network fetch. No loading UI at any point.
+    if let Some(view) = load_last_view() {
+        let mut st = state.lock().unwrap();
+        st.centre_lat = view.lat;
+        st.centre_lon = view.lon;
+        st.zoom = view.zoom;
+        st.pinch_last_zoom = view.zoom;
+        st.last_tile_centre = (view.lat, view.lon, view.zoom);
+        eprintln!("[tile] restored last view lat={} lon={} zoom={}", view.lat, view.lon, view.zoom);
+    }
+
+    // v0.3.23: preload the initial grid's tiles from the disk
+    // cache into the in-memory cache BEFORE the first refresh,
+    // so the first frame is already tiled when the app opens.
+    // v0.3.25: preload ONLY the factor this display needs and
+    // only the visible grid + zoom-1 parents. Preloading both
+    // factors plus the ring was ~274 entries into an 80-entry
+    // byte-bounded cache — eviction threw away the visible
+    // grid itself and the first refresh refetched it. If the
+    // scale is not known yet (Android pre-window), factor 1
+    // preloads and the first sized refresh reads the zoom+1
+    // children straight from disk (no network) instead.
+    {
+        let (lat, lon, zoom) = {
+            let st = state.lock().unwrap();
+            (st.centre_lat, st.centre_lon, st.zoom)
+        };
+        let (win_w, win_h) = logical_window_size(&ui);
+        let tile_px = tile_px_for_window(win_w);
+        let rows = rows_for_height(win_h, tile_px);
+        let cols = cols_for_width(win_w, tile_px);
+        let factor = supersample_factor(tile_px, ui.window().scale_factor(), zoom);
+        let mut preloaded = 0;
+        let preload_grid = |z: u8, count: &mut usize| {
+            for (x, y) in tile_grid_centred_cols(lat, lon, z, rows, cols) {
+                if let Some(tile) = cached_display_tile(z, x, y, factor) {
+                    store_tile(&mut state.lock().unwrap(), z, x, y, factor, tile);
+                    *count += 1;
+                }
+            }
+        };
+        preload_grid(zoom, &mut preloaded);
+        if zoom > 0 {
+            preload_grid(zoom - 1, &mut preloaded);
+        }
+        eprintln!("[tile] preloaded {preloaded} tiles from disk cache (factor {factor})");
+        // v0.3.25 smart cache: one eviction pass at launch
+        // (saves throttle theirs to once a minute).
+        std::thread::spawn(evict_tiles_now);
+    }
+
+    // Initial tiles (blank pastel until the real ones arrive).
+    // v0.3.6: the map is a tile MODEL now, not nine properties —
+    // both layers start as blank models sized to the window
+    // (480x900 default on desktop: 8 rows, 160px tiles).
+    {
+        // v0.3.17: logical size (see logical_window_size) —
+        // Window::size() is physical; using it raw is the
+        // 0.3.16 pin/label bias. At startup on Android the
+        // window is 0x0 either way, so the fallback 160px
+        // below still applies.
+        let (win_w, win_h) = logical_window_size(&ui);
+        // v0.3.7: tile_px_for_window — on Android the window is
+        // 0x0 here (before ui.run()), so the fallback 160px
+        // applies instead of 1px; refresh_tiles (called just
+        // below, and again on creator open) rewrites the
+        // property from the live size anyway.
+        let tile_px = tile_px_for_window(win_w);
+        let rows = rows_for_height(win_h, tile_px);
+        let cols = cols_for_width(win_w, tile_px);
+        let cells = cols * rows;
+        ui.set_map_tile_px(tile_px);
+        let (cx0, cy0) = {
+            let st = state.lock().unwrap();
+            (st.tile_centre_x_px, st.tile_centre_y_px)
+        };
+        ui.set_map_tiles_a(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0));
+        ui.set_map_tiles_b(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0));
+    }
+    refresh_tiles(weak.clone(), state.clone());
+
+    // --- navigation ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_new_quest(move || {
+            if let Some(ui) = w.upgrade() {
+                // v0.3.0: the creator opens on the full-screen map
+                // with the bottom sheet COLLAPSED, so the map is
+                // what you see first — never the expanded form.
+                ui.set_sheet_expanded(false);
+                ui.set_screen(2);
+                // v0.3.7: a fresh creator is a fresh quest — the
+                // post-share success line goes back to the hint.
+                ui.set_share_just_succeeded(false);
+                // v0.3.2: refresh the tiles ON CREATOR OPEN, with
+                // a fresh retry budget. The 0.3.1 first open only
+                // refreshed at app startup (before ui.run(), while
+                // screen == 0), so its fetches and retries were
+                // spent before the user ever saw the map — by the
+                // time NEW QUEST was tapped, the budget was gone.
+                // v0.3.23: there is no loading overlay any more,
+                // so this refresh is only about the tiles and
+                // the retry budget, not about any visible state.
+                {
+                    let mut st = s.lock().unwrap();
+                    st.tile_load.attempts = 0;
+                }
+                refresh_tiles(w.clone(), s.clone());
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_coming_back(move || {
+            if let Some(ui) = w.upgrade() {
+                // v0.3.0: the rejoin field starts EMPTY every time
+                // COMING BACK opens. In 0.2.3 it retained the last
+                // code and typing appended to it, so a QD- code
+                // typed after a DROP- code became one long garbage
+                // string instead of replacing it.
+                ui.set_rejoin_code("".into());
+                ui.set_rejoin_link("".into());
+                ui.set_screen(1);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        ui.on_back_to_start(move || {
+            if let Some(ui) = w.upgrade() {
+                // v0.3.18: clear the rejoin fields on LEAVING
+                // COMING BACK too (the < Back button path; the
+                // Android BACK path clears them in .slint
+                // handle-back). Entering already clears them
+                // (on_coming_back), but both ends are covered
+                // now, so no stale code can survive a round
+                // trip — the 0.3.17 Ramus round typed a DROP-
+                // code into a field that still held a rejected
+                // QD- code.
+                ui.set_rejoin_code("".into());
+                ui.set_rejoin_link("".into());
+                // v0.3.25: no start screen — Back from rejoin
+                // returns to the map.
+                ui.set_screen(2);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_leave_room(move || {
+            if let Some(ui) = w.upgrade() {
+                // Bug sweep (v0.2.1): leaving a room must not leak
+                // the old room's draft into the next one — clear
+                // every form field, the pin, and the share panel.
+                {
+                    let mut st = s.lock().unwrap();
+                    st.room = None;
+                    st.pin = None;
+                    st.centre_lat = DEFAULT_LAT;
+                    st.centre_lon = DEFAULT_LON;
+                    st.zoom = DEFAULT_ZOOM;
+                }
+                ui.set_room_banner("".into());
+                ui.set_share_link("".into());
+                ui.set_share_code("".into());
+                ui.set_share_error("".into());
+                ui.set_share_missing("".into());
+                // v0.3.7: leaving the room resets the
+                // post-share success line with everything else.
+                ui.set_share_just_succeeded(false);
+                ui.set_last_focus_field(-1);
+                ui.set_sender("".into());
+                ui.set_partner("".into());
+                ui.set_photo_path("".into());
+                ui.set_quest_title("".into());
+                ui.set_quest_details("".into());
+                ui.set_quest_type(0);
+                ui.set_reward(0);
+                ui.set_location_query("".into());
+                ui.set_location_label("".into());
+                ui.set_has_pin(false);
+                ui.set_pin_x(0.5);
+                ui.set_pin_y(0.5);
+                ui.set_pin_visible(false);
+                ui.set_show_suggestions(false);
+                ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())));
+                ui.set_selected_preset(-1);
+                ui.set_avatar_initial("?".into());
+                set_sent_quests(&ui, &None);
+                // v0.3.25: no start screen — leaving a room
+                // lands back on the map, sheet collapsed, tiles
+                // refreshed for the reset centre.
+                ui.set_sheet_expanded(false);
+                ui.set_screen(2);
+                refresh_tiles(w.clone(), s.clone());
+            }
+        });
+    }
+
+    // --- avatar initial ---
+    {
+        let w = weak.clone();
+        ui.on_sender_edited(move || {
+            if let Some(ui) = w.upgrade() {
+                let initial = avatar_initial_for(&ui.get_sender());
+                ui.set_avatar_initial(initial.into());
+                // v0.3.6: editing clears a stale share error —
+                // the 0.3.5 error stayed up after the field was
+                // filled, so the next tap looked like it failed.
+                ui.set_share_error("".into());
+                ui.set_share_missing("".into());
+                // v0.3.7: editing starts the next quest — the
+                // post-share success line goes back to the hint.
+                ui.set_share_just_succeeded(false);
+            }
+        });
+    }
+
+    // --- presets ---
+    // v0.2.1: the callback goes through preset_form_values()
+    // (unit-tested in presets.rs), so the wiring is proven in
+    // Rust as well as in Slint. The 0.2.0 failure was in the UI:
+    // the pill's tap target was smaller than its overflowing
+    // label, so taps on the visible text missed the TouchArea.
+    // Pill sizing is fixed in ui/app.slint (explicit widths).
+    {
+        let w = weak.clone();
+        ui.on_apply_preset(move |i| {
+            if let Some(ui) = w.upgrade() {
+                if i < 0 {
+                    return;
+                }
+                if let Some(v) = preset_form_values(i as usize) {
+                    ui.set_quest_title(v.title.into());
+                    ui.set_quest_details(v.details.into());
+                    ui.set_quest_type(v.quest_type.icon_index());
+                    ui.set_reward(match v.reward {
+                        Reward::One => 0,
+                        Reward::Two => 1,
+                        Reward::Three => 2,
+                    });
+                    ui.set_selected_preset(i);
+                    // v0.3.6: a preset fills the quest, so it
+                    // clears a stale share error (the quest was
+                    // the missing field).
+                    ui.set_share_error("".into());
+                    ui.set_share_missing("".into());
+                    // v0.3.7: a preset starts the next quest —
+                    // the post-share success line goes back to
+                    // the hint.
+                    ui.set_share_just_succeeded(false);
+                    ui.set_toast(format!("Quest idea: {}", v.title).into());
+                }
+            }
+        });
+    }
+
+    // --- place search: SEARCH button picks the first result ---
+    // v0.2.2: the result sets the PIN (via apply_place_to_state),
+    // not just the label — in 0.2.1 search showed "Pinned: Miami
+    // Beach" and SHARE still failed with "Pick a location first".
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_search_places(move || {
+            if let Some(ui) = w.upgrade() {
+                let query = ui.get_location_query().to_string();
+                if query.trim().is_empty() {
+                    return;
+                }
+                let w2 = w.clone();
+                let s2 = s.clone();
+                std::thread::spawn(move || {
+                    // v0.3.23: cached search — a recent query's
+                    // suggestions come back from disk instantly.
+                    match search_places_cached(&query) {
+                        Ok(results) => {
+                            let first = results.into_iter().next();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = w2.upgrade() {
+                                    if let Some(place) = first {
+                                        let label = place.short_label();
+                                        let (pinned, new_centre) = {
+                                            let mut st = s2.lock().unwrap();
+                                            let old = (st.centre_lat, st.centre_lon);
+                                            let p = apply_place_to_state(&mut st, &place);
+                                            // v0.3.22: animate the recentre —
+                                            // put the old centre back, then
+                                            // glide to the new one (see
+                                            // start_centre_anim). The pin
+                                            // is already at the new
+                                            // lat/lon, so it slides into
+                                            // view with the map.
+                                            let new_centre = p;
+                                            if p.is_some() {
+                                                st.centre_lat = old.0;
+                                                st.centre_lon = old.1;
+                                            }
+                                            set_pin_ui(&ui, &st);
+                                            (p.is_some(), new_centre)
+                                        };
+                                        if pinned {
+                                            ui.set_location_label(label.clone().into());
+                                            ui.set_share_error("".into());
+                                            ui.set_share_missing("".into());
+                                            ui.set_toast(format!("Pinned: {label}").into());
+                                            refresh_tiles(w2.clone(), s2.clone());
+                                            if let Some((nlat, nlon)) = new_centre {
+                                                start_centre_anim(w2.clone(), s2.clone(), nlat, nlon);
+                                            }
+                                        } else {
+                                            ui.set_toast("That place has no coordinates.".into());
+                                        }
+                                    } else {
+                                        ui.set_toast("No places found.".into());
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = w2.upgrade() {
+                                    ui.set_toast("Search failed. Pan the map and drop a pin instead.".into());
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // v0.3.14: the search focus proof. The top search bar
+    // reports its TextInput's focus state (Field.focus-changed
+    // -> AppWindow.search-focus-changed) and Rust logs it as
+    // "[focus] search has-focus=... query_len=..." — visible
+    // in logcat (eprintln, same channel as the [tile] logs)
+    // and in desktop stderr. Ramus 0.3.13 proved the search
+    // can be broken with the keyboard up and the field empty,
+    // so the ONLY proof that a tap lands focus on the
+    // TextInput is this line reading has-focus=true right
+    // after the tap, before any typing. If it reads false
+    // (or never appears) after a tap on the bar, Slint focus
+    // is pointing elsewhere and the Android IME path
+    // (ensure_focus_and_ime, which runs only on the
+    // TextInput's own Released event) cannot run — do NOT
+    // ship another geometry or overlay fix; the ancestry
+    // above the bar is the suspect. The edited line below
+    // is the second half of the proof: it must follow a
+    // has-focus=true line with the same query the tester
+    // typed, or the keystrokes are landing in the IME
+    // composing buffer instead of the field.
+    {
+        let w = weak.clone();
+        ui.on_search_focus_changed(move |focused| {
+            if let Some(ui) = w.upgrade() {
+                let query_len = ui.get_location_query().len();
+                eprintln!("{}", search_focus_log_line(focused, query_len));
+            }
+        });
+    }
+
+    // --- v0.3.15 [hit] log: every map-touch pointer-down, with
+    // the tap as a fraction of the map rectangle. See the
+    // callback declaration in ui/app.slint: with the backend
+    // [touch] log (vendored android-activity adapter) and the
+    // [focus] log above, this names the recipient of any tap —
+    // a top-edge search tap that reaches the map logs here, one
+    // that reaches the search logs [focus], one that logs
+    // neither never reached Slint dispatch.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_map_pointer_down(move |fx, fy| {
+            eprintln!("[hit] map-touch down fx={fx:.3} fy={fy:.3}");
+            // v0.3.23: a new press grabs the map — any fling in
+            // flight stops at once, and the pan offset clears.
+            if let Some(ui) = w.upgrade() {
+                cancel_fling(&ui, &s);
+            }
+        });
+    }
+
+    // --- live suggestions: as you type (3+ chars), fetch matches
+    // and show them under the search field. Tapping one pins it.
+    // Keystroke guard: no fetch under 3 chars, and no repeat fetch
+    // for a query already fetched; stale results (query changed
+    // while fetching) are dropped on arrival.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_location_typed(move || {
+            if let Some(ui) = w.upgrade() {
+                let query = ui.get_location_query().to_string();
+                eprintln!("[focus] search edited query_len={} query={:?}", query.len(), query);
+                let trimmed = query.trim().to_string();
+                if trimmed.len() < 3 {
+                    s.lock().unwrap().suggestions.clear();
+                    ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())));
+                    ui.set_show_suggestions(false);
+                    return;
+                }
+                if trimmed == s.lock().unwrap().last_suggestion_query {
+                    return;
+                }
+                s.lock().unwrap().last_suggestion_query = trimmed.clone();
+                let w2 = w.clone();
+                let s2 = s.clone();
+                std::thread::spawn(move || {
+                    if let Ok(results) = search_places_cached(&trimmed) {
+                        let labels: Vec<slint::SharedString> =
+                            results.iter().map(|p| p.display_name.clone().into()).collect();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = w2.upgrade() {
+                                // Drop stale results: the user may
+                                // have typed more since the fetch.
+                                if ui.get_location_query().trim() != trimmed {
+                                    return;
+                                }
+                                {
+                                    let mut st = s2.lock().unwrap();
+                                    st.suggestions = results;
+                                }
+                                // v0.3.25 small tweak: no empty
+                                // dropdown panel for a nonsense
+                                // query (was a blank white box
+                                // until BACK or a map tap).
+                                let has_any = !labels.is_empty();
+                                ui.set_search_suggestions(ModelRc::new(VecModel::from(labels)));
+                                ui.set_show_suggestions(has_any);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    // --- pick a suggestion: pin that exact place ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_pick_suggestion(move |i| {
+            if let Some(ui) = w.upgrade() {
+                let place = {
+                    let mut st = s.lock().unwrap();
+                    let place = st.suggestions.get(i as usize).cloned();
+                    st.suggestions.clear();
+                    place
+                };
+                if let Some(place) = place {
+                    let label = place.short_label();
+                    let (pinned, new_centre) = {
+                        let mut st = s.lock().unwrap();
+                        let old = (st.centre_lat, st.centre_lon);
+                        let p = apply_place_to_state(&mut st, &place);
+                        // v0.3.22: animate the recentre (see
+                        // on_search_places above) — old centre
+                        // back, then glide to the picked place.
+                        let new_centre = p;
+                        if p.is_some() {
+                            st.centre_lat = old.0;
+                            st.centre_lon = old.1;
+                        }
+                        set_pin_ui(&ui, &st);
+                        (p.is_some(), new_centre)
+                    };
+                    ui.set_show_suggestions(false);
+                    ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())));
+                    ui.set_location_query(label.clone().into());
+                    if pinned {
+                        ui.set_location_label(label.clone().into());
+                        // v0.3.6: pinning clears a stale share
+                        // error (the pin was the missing field).
+                        ui.set_share_error("".into());
+                        ui.set_share_missing("".into());
+                        ui.set_toast(format!("Pinned: {label}").into());
+                        refresh_tiles(w.clone(), s.clone());
+                        if let Some((nlat, nlon)) = new_centre {
+                            start_centre_anim(w.clone(), s.clone(), nlat, nlon);
+                        }
+                    } else {
+                        ui.set_toast("That place has no coordinates.".into());
+                    }
+                }
+            }
+        });
+    }
+
+    // --- drop pin at centre ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_drop_pin(move || {
+            if let Some(ui) = w.upgrade() {
+                let (lat, lon) = {
+                    let mut st = s.lock().unwrap();
+                    st.pin = Some((st.centre_lat, st.centre_lon));
+                    (st.centre_lat, st.centre_lon)
+                };
+                set_pin_ui(&ui, &s.lock().unwrap());
+                ui.set_share_error("".into());
+                ui.set_share_missing("".into());
+                // v0.3.7: a new pin starts the next quest —
+                // the post-share success line goes back to
+                // the hint.
+                ui.set_share_just_succeeded(false);
+                ui.set_toast("Pin dropped.".into());
+                let w2 = w.clone();
+                std::thread::spawn(move || {
+                    let label = reverse_geocode_cached(lat, lon);
+                    // Bug sweep: if reverse-geocoding fails, the
+                    // pin still counts and the label falls back
+                    // to coordinates instead of staying blank.
+                    let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w2.upgrade() {
+                            ui.set_location_label(label.into());
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    // --- drop pin ANYWHERE on the map (v0.2.2, tap-anywhere) ---
+    // fx/fy are fractions of the map rectangle (0.0..1.0); the tap
+    // becomes a real lat/lon via latlon_from_map_fraction, the pin
+    // is drawn at the tap spot, and the label reverse-geocodes.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_drop_pin_at(move |fx, fy| {
+            // v0.3.15 [hit] log: the tap's fractions as Slint
+            // delivered them, BEFORE any double-tap / pin math.
+            // Together with the backend [touch] log and the
+            // [focus] log, this names the recipient of a tap:
+            // a top-edge search tap that reaches the map logs
+            // here (and drops a pin); one that reaches the
+            // search logs [focus] instead; one that logs
+            // neither never reached Slint dispatch at all.
+            eprintln!("[hit] drop-pin-at fx={fx:.3} fy={fy:.3}");
+            // v0.3.25 small tweak: a room load (OPEN ROOM fires
+            // on press) suppresses the pin-drop its finger
+            // release would otherwise land on the creator map.
+            {
+                let mut st = s.lock().unwrap();
+                if let Some(until) = st.suppress_pin_until {
+                    if std::time::Instant::now() < until {
+                        st.suppress_pin_until = None;
+                        return;
+                    }
+                    st.suppress_pin_until = None;
+                }
+            }
+            if let Some(ui) = w.upgrade() {
+                // v0.3.8: a second tap within 400ms at the same
+                // spot is a DOUBLE-TAP, not a second pin — zoom
+                // in one step instead (the top bar's + / -
+                // buttons are gone, so this and pinch are the
+                // only zoom paths). The pin from the first tap
+                // is already exactly where the finger was, so
+                // nothing is re-dropped; the guard is cleared
+                // so the next tap is a fresh single tap again.
+                let double_tap = {
+                    let st = s.lock().unwrap();
+                    match st.last_pin_drop {
+                        Some((when, lfx, lfy)) => is_double_tap(
+                            Some((when, lfx, lfy)),
+                            when.elapsed().as_millis(),
+                            fx as f64,
+                            fy as f64,
+                        ),
+                        None => false,
+                    }
+                };
+                if double_tap {
+                    s.lock().unwrap().last_pin_drop = None;
+                    let target = next_zoom(s.lock().unwrap().zoom, 1);
+                    animate_zoom_to(w.clone(), s.clone(), target);
+                    return;
+                }
+                let (lat, lon) = {
+                    let mut st = s.lock().unwrap();
+                    st.last_pin_drop =
+                        Some((std::time::Instant::now(), fx as f64, fy as f64));
+                    // v0.3.15: CENTRED math for the centred grid
+                    // — a tap's lat/lon is measured from the
+                    // screen centre over the VISIBLE height in
+                    // tiles, not `tile_rows`. The old row-aware
+                    // math stretched every tap ~2 tiles south
+                    // of the street the pin visibly sat on
+                    // (Ramus 0.3.14: pin next to NW 29th/30th,
+                    // label "318, Northwest 10th Street").
+                    // Dropping a pin also clears a stale share
+                    // error (the pin was the missing field) —
+                    // see build_shared_room.
+                    let (lat, lon) = latlon_from_map_fraction_centred_sized(
+                        st.centre_lat,
+                        st.centre_lon,
+                        st.zoom,
+                        st.map_visible_width_tiles as f64,
+                        st.map_visible_height_tiles as f64,
+                        fx as f64,
+                        fy as f64,
+                    );
+                    st.pin = Some((lat, lon));
+                    (lat, lon)
+                };
+                set_pin_ui(&ui, &s.lock().unwrap());
+                ui.set_share_error("".into());
+                ui.set_share_missing("".into());
+                // v0.3.7: a new pin starts the next quest —
+                // the post-share success line goes back to
+                // the hint.
+                ui.set_share_just_succeeded(false);
+                ui.set_toast("Pin dropped.".into());
+                let w2 = w.clone();
+                std::thread::spawn(move || {
+                    let label = reverse_geocode_cached(lat, lon);
+                    let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w2.upgrade() {
+                            ui.set_location_label(label.into());
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    // --- map pan / zoom ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_pan_map(move |dir| {
+            {
+                let mut st = s.lock().unwrap();
+                // v0.3.22: a drag cancels an in-flight centre
+                // animation — the finger always wins over a
+                // programmatic recentre, or the animation
+                // would overwrite the drag's centre on its
+                // next 16ms step and the map would fight the
+                // finger.
+                st.centre_anim = None;
+                // v0.2.3: the step math lives in map::pan_centre
+                // (unit-tested in map.rs) instead of inline here.
+                let (lat, lon) = pan_centre(st.centre_lat, st.centre_lon, st.zoom, dir.as_str());
+                st.centre_lat = lat;
+                st.centre_lon = lon;
+            }
+            if let Some(ui) = w.upgrade() {
+                set_pin_ui(&ui, &s.lock().unwrap());
+            }
+            refresh_tiles(w.clone(), s.clone());
+        });
+    }
+    // --- map drag-pan (v0.3.1): a swipe on the map pans it, a short
+    // tap drops a pin. The Slint side decides tap-vs-drag with the
+    // 16px threshold (map::is_tap) and only calls this for a drag,
+    // passing the drag as fractions of the map rectangle.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_pan_map_by(move |dfx, dfy| {
+            // v0.3.15 [hit] log: the drag fractions as Slint
+            // delivered them (see drop-pin-at above).
+            eprintln!("[hit] pan-map-by dfx={dfx:.3} dfy={dfy:.3}");
+            {
+                let mut st = s.lock().unwrap();
+                // v0.3.22: a drag cancels an in-flight centre
+                // animation (see on_pan_map above). v0.3.23:
+                // it also cancels any fling — and this is the
+                // commit path for the Slint-owned pan offset:
+                // the Slint side only calls this when the
+                // accumulated offset passes half a tile, so
+                // the centre moves in tile-sized steps while
+                // the rendered layer translates continuously
+                // under the finger (see map-pan-offset).
+                st.fling = None;
+                st.centre_anim = None;
+                // v0.3.15: CENTRED pan — the drag fraction is of
+                // the VISIBLE rectangle (map_visible_height_tiles
+                // tall, not tile_rows). The new centre is the
+                // lat/lon that was at fraction (0.5 - dfx,
+                // 0.5 - dfy) before the drag, so the content
+                // follows the finger and the pin stays on its
+                // street while panning.
+                let visible_w = st.map_visible_width_tiles as f64;
+                let visible = st.map_visible_height_tiles as f64;
+                let (lat, lon) = pan_centre_by_fraction_centred_sized(
+                    st.centre_lat,
+                    st.centre_lon,
+                    st.zoom,
+                    visible_w,
+                    visible,
+                    dfx as f64,
+                    dfy as f64,
+                );
+                st.centre_lat = lat;
+                st.centre_lon = lon;
+            }
+            if let Some(ui) = w.upgrade() {
+                set_pin_ui(&ui, &s.lock().unwrap());
+            }
+            refresh_tiles(w.clone(), s.clone());
+        });
+    }
+    // --- v0.3.23 photo-smooth pan: velocity sampling + fling ---
+    // The Slint side translates the map layer continuously via
+    // map-pan-offset and calls pan-moved with each incremental
+    // pixel delta; Rust only records the samples (for the
+    // release velocity) and commits the centre at the half-tile
+    // threshold via pan-map-by. On release, pan-released starts
+    // the inertial fling from the recent samples.
+    {
+        let s = state.clone();
+        ui.on_pan_moved(move |dx, dy| {
+            let mut st = s.lock().unwrap();
+            let now = std::time::Instant::now();
+            st.pan_samples.retain(|(t, _, _)| now.duration_since(*t).as_millis() < 150);
+            st.pan_samples.push_back((now, dx, dy));
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_pan_released(move || {
+            start_fling(w.clone(), s.clone());
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_zoom_map(move |d| {
+            // v0.2.3: clamping lives in map::next_zoom
+            // (unit-tested in map.rs). v0.3.6: the tap animates
+            // (scale the current tiles, crossfade the new ones
+            // in) instead of a hard swap — see animate_zoom_to.
+            let target = {
+                let st = s.lock().unwrap();
+                next_zoom(st.zoom, d)
+            };
+            animate_zoom_to(w.clone(), s.clone(), target);
+        });
+    }
+    // --- pinch zoom (v0.3.4) ---
+    // The Slint ScaleRotateGestureHandler reports the gesture's
+    // cumulative scale (1.0 at start); Rust maps it to whole
+    // zoom steps via map::pinch_target_zoom and re-fetches only
+    // when the step actually changes, so a long pinch is a few
+    // tile refreshes, not one per event. Slint 1.19's handler
+    // supports touchscreens on all platforms, and the Android
+    // backend forwards per-pointer MotionEvents, so two-finger
+    // touch reaches the core's pinch recogniser. If a device
+    // never delivers a pinch, double-tap to zoom in is the
+    // fallback (v0.3.8: the top bar's + / - buttons are gone,
+    // so pinch + double-tap are the only zoom paths) — see
+    // README v0.3.4 / v0.3.8.
+    {
+        let s = state.clone();
+        ui.on_pinch_started(move || {
+            let mut st = s.lock().unwrap();
+            st.pinch_start_zoom = Some(st.zoom);
+            st.pinch_last_zoom = st.zoom;
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_pinch_updated(move |scale| {
+            let target = {
+                let mut st = s.lock().unwrap();
+                let start = st.pinch_start_zoom.unwrap_or(st.zoom);
+                let target = pinch_target_zoom(start, scale);
+                if target == st.pinch_last_zoom {
+                    return;
+                }
+                st.pinch_last_zoom = target;
+                target
+            };
+            // v0.3.6: a pinch step animates exactly like a +/-
+            // tap (animate_zoom_to owns the zoom change and the
+            // layer-B refresh), so the map never jumps mid-pinch.
+            animate_zoom_to(w.clone(), s.clone(), target);
+        });
+    }
+    {
+        let s = state.clone();
+        ui.on_pinch_ended(move || {
+            s.lock().unwrap().pinch_start_zoom = None;
+        });
+    }
+    // --- retry tiles after a load failure (v0.3.3) ---
+    // The failure state ("Map tiles could not load — tap to
+    // retry") calls this: reset the auto-retry budget for the
+    // current view and re-refresh. Failed tiles were never
+    // cached, so this fetches them from the network again.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_retry_tiles(move || {
+            {
+                let mut st = s.lock().unwrap();
+                st.tile_load.attempts = 0;
+                st.tile_load.retry_scheduled = false;
+            }
+            if let Some(ui) = w.upgrade() {
+                ui.set_map_load_failed(false);
+            }
+            refresh_tiles(w.clone(), s.clone());
+        });
+    }
+
+    // --- share ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_share_quest(move || {
+            if let Some(ui) = w.upgrade() {
+                // v0.3.6: read the LIVE values at tap time — the
+                // UI's sender/partner/title right now, and the
+                // pin from state right now — and build through
+                // build_shared_room (unit-tested). On failure the
+                // error names the FIRST missing field and the UI
+                // highlights it (share-missing); the error clears
+                // the moment the user edits a field, picks a
+                // preset, or drops a pin, so a stale error can
+                // never make a later tap look like it failed.
+                let sender = ui.get_sender().to_string();
+                let partner = ui.get_partner().to_string();
+                let title = ui.get_quest_title().to_string();
+                let pin = s.lock().unwrap().pin;
+                let details = ui.get_quest_details().to_string();
+                let quest_type = QuestType::ALL
+                    .get(ui.get_quest_type() as usize)
+                    .copied()
+                    .unwrap_or(QuestType::Errands);
+                let reward = match ui.get_reward() {
+                    1 => Reward::Two,
+                    2 => Reward::Three,
+                    _ => Reward::One,
+                };
+                let location_label = {
+                    let l = ui.get_location_label().to_string();
+                    if l.is_empty() { None } else { Some(l) }
+                };
+                let photo = ui.get_photo_path().to_string();
+                let existing = s.lock().unwrap().room.clone();
+                let room = match build_shared_room(
+                    &sender,
+                    &partner,
+                    &title,
+                    &details,
+                    quest_type,
+                    reward,
+                    location_label,
+                    pin,
+                    &photo,
+                    existing,
+                ) {
+                    Ok(room) => {
+                        ui.set_share_error("".into());
+                        ui.set_share_missing("".into());
+                        room
+                    }
+                    Err(missing) => {
+                        // v0.2.1: a toast AND a persistent error
+                        // line on EVERY share attempt — never
+                        // silently do nothing.
+                        let first = missing.into_iter().next().unwrap_or("sender");
+                        let message = missing_field_message(first);
+                        ui.set_toast(message.into());
+                        ui.set_share_error(message.into());
+                        ui.set_share_missing(first.into());
+                        // v0.3.7: a failed share is not a
+                        // success — the footer hint comes back.
+                        ui.set_share_just_succeeded(false);
+                        return;
+                    }
+                };
+                let dir = default_data_dir();
+                match save_room(&dir, &room) {
+                    Ok(_) => {
+                        // v0.3.23: measure the link/code widths
+                        // for the LinkFields (~9.5px per char at
+                        // 16px Inter) and the wrapped line count
+                        // for the link (~42 chars per line in a
+                        // ~400px field), so the whole link is
+                        // VISIBLE at once, not truncated.
+                        let link = encode_share_link(&room);
+                        ui.set_share_link(link.clone().into());
+                        ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
+                        ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
+                        ui.set_share_code(room.code.clone().into());
+                        ui.set_share_code_width((room.code.chars().count() as f32 * 9.5).max(200.0));
+                        ui.set_quest_title("".into());
+                        ui.set_selected_preset(-1);
+                        ui.set_share_error("".into());
+                        ui.set_share_missing("".into());
+                        // v0.3.7: the footer hint ("Sharing
+                        // needs a name, a partner, ...") reads
+                        // like a persistent warning after a
+                        // successful share, so it swaps to a
+                        // success line until the user starts the
+                        // next quest (any edit / preset / pin /
+                        // leave-room resets it — see those
+                        // handlers).
+                        ui.set_share_just_succeeded(true);
+                        set_sent_quests(&ui, &Some(room.clone()));
+                        s.lock().unwrap().room = Some(room);
+                        ui.set_toast(share_toast_for(&sender, &partner, &title, pin).into());
+                    }
+                    Err(e) => {
+                        let msg = format!("Could not save the quest: {e}");
+                        ui.set_toast(msg.clone().into());
+                        ui.set_share_error(msg.into());
+                        ui.set_share_just_succeeded(false);
+                    }
+                }
+            }
+        });
+    }
+
+    // --- sent quests: delete / copy ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_delete_quest(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let mut st = s.lock().unwrap();
+                if let Some(mut loaded) = st.room.clone() {
+                    // v0.2.2: delete goes through Room::delete_mission
+                    // (unit-tested in models.rs), not inline retain.
+                    if loaded.delete_mission(id.as_str()) {
+                        let dir = default_data_dir();
+                        let _ = save_room(&dir, &loaded);
+                        set_sent_quests(&ui, &Some(loaded.clone()));
+                        // v0.3.25 small tweak: if no remaining
+                        // quest carries the pin, the pin goes too
+                        // (it used to survive quest deletion).
+                        if st.pin.is_some()
+                            && !loaded.missions.iter().any(|m| {
+                                m.lat.is_some() && m.lon.is_some()
+                            })
+                        {
+                            st.pin = None;
+                            set_pin_ui(&ui, &st);
+                            ui.set_location_label("".into());
+                        }
+                        st.room = Some(loaded);
+                        ui.set_toast("Quest deleted.".into());
+                    }
+                }
+            }
+        });
+    }
+    // v0.2.1: mark a sent quest done / not done, earn its hearts.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_toggle_done(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let mut st = s.lock().unwrap();
+                if let Some(mut loaded) = st.room.clone() {
+                    // Toggle exactly once, on the room that gets saved.
+                    let toast = match loaded.toggle_done(id.as_str()) {
+                        Some(done) => {
+                            let hearts = loaded
+                                .missions
+                                .iter()
+                                .find(|m| m.id == id.as_str())
+                                .map(|m| m.reward_hearts)
+                                .unwrap_or(0);
+                            if done {
+                                format!(
+                                    "Quest done - {} heart{} earned.",
+                                    hearts,
+                                    if hearts == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Quest marked not done.".to_string()
+                            }
+                        }
+                        None => "Quest not found.".to_string(),
+                    };
+                    let dir = default_data_dir();
+                    let _ = save_room(&dir, &loaded);
+                    set_sent_quests(&ui, &Some(loaded.clone()));
+                    st.room = Some(loaded);
+                    ui.set_toast(toast.into());
+                }
+            }
+        });
+    }
+    // --- v0.3.23: REAL clipboard copy ---
+    // What was wrong before: on_copy_link copied NOTHING — it
+    // only re-set share_link/share_code and showed the toast
+    // "Quest link is shown above - long-press to copy it.",
+    // and long-press selection could not work anyway (the
+    // vendored backend patch disables the Android cursor
+    // handles). Now both copy actions put the FULL string from
+    // the underlying room data onto the real Android clipboard
+    // (ClipboardManager via JNI — see clipboard.rs), never from
+    // a truncated display label, and confirm with a toast.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_copy_link(move |_id| {
+            if let Some(ui) = w.upgrade() {
+                if let Some(loaded) = s.lock().unwrap().room.clone() {
+                    let link = encode_share_link(&loaded);
+                    ui.set_share_link(link.clone().into());
+                    ui.set_share_code(loaded.code.clone().into());
+                    // Measure the link width + wrapped line
+                    // count for the LinkField: ~9.5px per char
+                    // at 16px Inter, ~42 chars per wrapped line.
+                    ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
+                    ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
+                    if copy_text(&link) {
+                        ui.set_toast("Link copied.".into());
+                    } else {
+                        ui.set_toast("Could not copy - the whole link is shown above.".into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_copy_code(move || {
+            if let Some(ui) = w.upgrade() {
+                if let Some(loaded) = s.lock().unwrap().room.clone() {
+                    let code = loaded.code.clone();
+                    ui.set_share_code(code.clone().into());
+                    ui.set_share_code_width((code.chars().count() as f32 * 9.5).max(200.0));
+                    if copy_text(&code) {
+                        ui.set_toast("Pairing code copied.".into());
+                    } else {
+                        ui.set_toast("Could not copy - the whole code is shown above.".into());
+                    }
+                }
+            }
+        });
+    }
+
+    // --- rejoin by code / link ---
+    // v0.3.25: both paths (and tapped share links, via
+    // check_incoming_link) load through load_room_into_ui.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_open_code(move |code| {
+            if let Some(ui) = w.upgrade() {
+                match rejoin_code(&code) {
+                    Ok(normalised) => {
+                        let dir = default_data_dir();
+                        match load_room(&dir, &normalised) {
+                            Ok(Some(loaded)) => {
+                                load_room_into_ui(w.clone(), s.clone(), loaded);
+                            }
+                            Ok(None) => {
+                                ui.set_toast("No saved room for that code on this device yet. Ask the sender for the share link.".into());
+                            }
+                            Err(e) => ui.set_toast(e.into()),
+                        }
+                    }
+                    Err(e) => ui.set_toast(e.to_string().into()),
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_open_link(move |link| {
+            if let Some(ui) = w.upgrade() {
+                match decode_share_link(&link) {
+                    Ok(loaded) => {
+                        let dir = default_data_dir();
+                        if let Err(e) = save_room(&dir, &loaded) {
+                            ui.set_toast(format!("Link opened, but the room could not be saved: {e}").into());
+                        }
+                        load_room_into_ui(w.clone(), s.clone(), loaded);
+                    }
+                    Err(e) => ui.set_toast(e.into()),
+                }
+            }
+        });
+    }
+
+    // --- photo ---
+    {
+        let w = weak.clone();
+        ui.on_pick_photo(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_toast("Photo picker: enter a photo path below - the gallery picker arrives in the next update.".into());
+            }
+        });
+    }
+
+    // v0.3.12: register the native BACK fallback (vendored
+    // backend, see vendor/i-slint-backend-android-activity/
+    // QUEST-DROP-PATCH.md change 2). The backend calls it when
+    // Slint reports Back unhandled — which is every Back press
+    // made while NOTHING has focus, because Slint routes Key.Back
+    // only to a focused item's ancestors (Ramus 0.3.11, session
+    // 0af71aab: BACK exited the app twice with the sheet expanded
+    // and no field ever tapped). The fallback just invokes the
+    // Slint handle-back callback, which owns the one BACK
+    // decision (collapse sheet -> go home -> false on the start
+    // screen, so the activity finishes normally). Android-only:
+    // the vendored crate does not exist on desktop.
+    #[cfg(target_os = "android")]
+    {
+        let w = weak.clone();
+        i_slint_backend_android_activity::set_back_fallback(Box::new(move || {
+            w.upgrade().map(|ui| ui.invoke_handle_back()).unwrap_or(false)
+        }));
+    }
+
+    // v0.3.25: a share link that launched the app loads its
+    // room now; the poll catches links tapped while running
+    // (singleTop onNewIntent -> setIntent -> changed data URI).
+    check_incoming_link(weak.clone(), state.clone());
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(500),
+            move || check_incoming_link(w.clone(), s.clone()),
+        );
+        // Leak: the timer must live as long as the event loop.
+        std::mem::forget(timer);
+    }
+    // v0.3.25: watch for window size / scale changes (first
+    // sizing on Android, rotation, fold/unfold, desktop resize)
+    // and re-tile at the new geometry + supersample factor.
+    // Before this, geometry was only recomputed when something
+    // else happened to refresh.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        let last = std::rc::Rc::new(std::cell::RefCell::new((0.0f32, 0.0f32, 0.0f32)));
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(250),
+            move || {
+                let Some(ui) = w.upgrade() else { return };
+                let (win_w, win_h) = logical_window_size(&ui);
+                let scale = ui.window().scale_factor();
+                let mut last = last.borrow_mut();
+                if win_w >= 100.0
+                    && ((win_w - last.0).abs() > 1.0
+                        || (win_h - last.1).abs() > 1.0
+                        || (scale - last.2).abs() > 0.01)
+                {
+                    *last = (win_w, win_h, scale);
+                    drop(last);
+                    refresh_tiles(w.clone(), s.clone());
+                    if let Some(ui) = w.upgrade() {
+                        set_pin_ui(&ui, &s.lock().unwrap());
+                    }
+                }
+            },
+        );
+        std::mem::forget(timer);
+    }
+
+    ui.run().expect("run AppWindow");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::latlon_from_map_fraction_rows;
+    use crate::tiles::tile_grid_sized;
+    use crate::models::{Mission, QuestType, Reward, Room};
+
+    fn room_with_two() -> Room {
+        let mut room = Room::new("DROP-AAAA-AAAA-AAAA".into(), "Lucia".into(), "Jay".into());
+        room.missions.push(Mission::new(
+            "Coffee".into(),
+            "".into(),
+            QuestType::Food,
+            Reward::One,
+            None,
+            None,
+            None,
+        ));
+        room.missions.push(Mission::new(
+            "Date night".into(),
+            "".into(),
+            QuestType::Dates,
+            Reward::Three,
+            None,
+            None,
+            None,
+        ));
+        room
+    }
+
+    #[test]
+    fn collapsed_sheet_summary_lines() {
+        // v0.3.0 bottom sheet: the collapsed summary shows the pin
+        // state on line 1 and the quest (or the form hint) on line 2.
+        assert_eq!(
+            sheet_summary(false, "", ""),
+            (
+                "Tap the map to drop a pin".to_string(),
+                "New Quest - names, quest, and sharing live here".to_string()
+            )
+        );
+        assert_eq!(
+            sheet_summary(true, "", ""),
+            (
+                "Pinned location".to_string(),
+                "New Quest - names, quest, and sharing live here".to_string()
+            )
+        );
+        assert_eq!(
+            sheet_summary(true, "Miami Beach", "Buy her flowers"),
+            (
+                "Pinned: Miami Beach".to_string(),
+                "Buy her flowers".to_string()
+            )
+        );
+        // A quest title with no pin yet still shows the title.
+        assert_eq!(
+            sheet_summary(false, "", "Get her coffee").0,
+            "Tap the map to drop a pin".to_string()
+        );
+        assert_eq!(
+            sheet_summary(false, "", "Get her coffee").1,
+            "Get her coffee".to_string()
+        );
+    }
+
+    #[test]
+    fn short_details_shows_the_description_on_the_card() {
+        // v0.3.1: the description was saved but never displayed.
+        // Short text passes through whole; long text is capped at
+        // 140 chars with an ellipsis, never silently dropped.
+        assert_eq!(short_details(""), "");
+        assert_eq!(short_details("Pick up a bouquet."), "Pick up a bouquet.");
+        assert_eq!(short_details("  padded  "), "padded");
+        let long = "x".repeat(200);
+        let short = short_details(&long);
+        assert_eq!(short.chars().count(), 140);
+        assert!(short.ends_with("..."));
+        let exact = "y".repeat(140);
+        assert_eq!(short_details(&exact), exact, "140 chars is shown whole");
+    }
+
+    #[test]
+    fn share_toast_shows_validation_on_every_attempt() {
+        // Bug 4: a share tap with no pin must say so, not stay silent.
+        // v0.3.6: the messages are specific per missing field.
+        assert_eq!(
+            share_toast_for("Lucia", "Jay", "Coffee", None),
+            "Drop a pin on the map to share."
+        );
+        assert_eq!(
+            share_toast_for("Lucia", "Jay", "", Some((25.79, -80.13))),
+            "Add a quest to share."
+        );
+        assert_eq!(
+            share_toast_for("Lucia", "Jay", "Coffee", Some((25.79, -80.13))),
+            "Quest saved and link copied. Send it to your partner."
+        );
+    }
+
+    #[test]
+    fn share_succeeds_with_all_fields_filled_at_zoom_18() {
+        // v0.3.6 regression test for the 0.3.5 Ramus failure:
+        // fill YOUR NAME and PARTNER'S NAME, tap the Flowers
+        // preset ("Buy her flowers"), drop a pin by tapping the
+        // map at zoom 18, tap SHARE QUEST — it MUST succeed.
+        // The pin comes from a real tap fraction through the
+        // row-aware math, exactly as the UI computes it.
+        let rows = rows_for_height(900.0, 160.0);
+        let (pin_lat, pin_lon) = latlon_from_map_fraction_rows(
+            DEFAULT_LAT, DEFAULT_LON, 18, rows, 0.5, 0.4,
+        );
+        let room = build_shared_room(
+            "Test Sender",
+            "Test Partner",
+            "Buy her flowers",
+            "A bouquet of roses",
+            QuestType::Gifts,
+            Reward::Two,
+            Some("Simon's Sportswear, 225, Lincoln Road".to_string()),
+            Some((pin_lat, pin_lon)),
+            "",
+            None,
+        );
+        let room = room.expect("share with all fields filled at zoom 18 must succeed");
+        assert_eq!(room.missions.len(), 1);
+        assert_eq!(room.missions[0].title, "Buy her flowers");
+        assert!(room.missions[0].lat.is_some() && room.missions[0].lon.is_some());
+        assert!(room.code.starts_with("DROP-"), "pairing code must be DROP- format");
+    }
+
+    #[test]
+    fn share_names_the_missing_partner_field() {
+        // v0.3.6: the ACTUAL 0.3.5 state — a focus-scroll
+        // mis-tap put the partner's text into the sender field,
+        // so PARTNER'S NAME was empty at tap time. The validator
+        // must name "partner", not a generic error.
+        let rows = rows_for_height(900.0, 160.0);
+        let (pin_lat, pin_lon) = latlon_from_map_fraction_rows(
+            DEFAULT_LAT, DEFAULT_LON, 15, rows, 0.5, 0.5,
+        );
+        let err = build_shared_room(
+            "Test SendergTest Partner",
+            "",
+            "Buy her flowers",
+            "",
+            QuestType::Gifts,
+            Reward::Two,
+            None,
+            Some((pin_lat, pin_lon)),
+            "",
+            None,
+        )
+        .expect_err("share with an empty partner name must fail");
+        assert_eq!(err, vec!["partner"]);
+        assert_eq!(missing_field_message(err[0]), "Add your partner's name to share.");
+    }
+
+    #[test]
+    fn zoom_transition_scale_is_two_per_step_from_start() {
+        // v0.3.6: the animated zoom scales the current tiles by
+        // 2x per zoom step, measured from the zoom the animation
+        // STARTED at — a second step mid-animation compounds
+        // from the start, never from the scaled layer.
+        assert_eq!(zoom_transition_scale(15, 16), 2.0);
+        assert_eq!(zoom_transition_scale(15, 17), 4.0);
+        assert_eq!(zoom_transition_scale(16, 15), 0.5);
+        assert_eq!(zoom_transition_scale(15, 15), 1.0);
+        assert_eq!(zoom_transition_scale(14, 18), 16.0);
+    }
+
+    #[test]
+    fn double_tap_second_tap_zooms_instead_of_dropping_a_second_pin() {
+        // v0.3.8: the top bar's + / - buttons are gone, so
+        // double-tap is a zoom path. A second tap within 400ms
+        // at (nearly) the same spot is a double-tap — the pin
+        // from the first tap is already there, so the second
+        // tap must zoom, not re-drop. A tap elsewhere, or a
+        // late tap, is a fresh single tap (new pin).
+        let now = std::time::Instant::now();
+        let last = Some((now, 0.5, 0.4));
+        assert!(is_double_tap(last, 150, 0.5, 0.4), "same spot, 150ms");
+        assert!(is_double_tap(last, 399, 0.51, 0.41), "nearby, just inside the window");
+        assert!(!is_double_tap(last, 400, 0.5, 0.4), "400ms is not a double-tap");
+        assert!(!is_double_tap(last, 150, 0.7, 0.4), "same time, different spot = new pin");
+        assert!(!is_double_tap(last, 150, 0.5, 0.6), "same time, different row = new pin");
+        assert!(!is_double_tap(None, 150, 0.5, 0.4), "no previous drop = first tap");
+    }
+
+    #[test]
+    fn top_search_suggestion_pins_and_recentres_the_map() {
+        // v0.3.8: the top search bar replaces the in-sheet
+        // search — same backend (apply_place_to_state), so a
+        // suggestion tap must pin that place AND move the map
+        // centre onto it, exactly as the old sheet search did.
+        // (The UI wiring — one Field bound to location-query,
+        // one suggestion list under the top bar — is asserted
+        // by the build script's static checks.)
+        let mut state = SharedState::default();
+        let place = crate::map::Place {
+            display_name: "Miami, Miami-Dade County, Florida, United States".into(),
+            lat: "25.7617".into(),
+            lon: "-80.1918".into(),
+        };
+        assert_eq!(apply_place_to_state(&mut state, &place), Some((25.7617, -80.1918)));
+        assert_eq!(state.pin, Some((25.7617, -80.1918)));
+        assert_eq!((state.centre_lat, state.centre_lon), (25.7617, -80.1918));
+        assert!(pin_fraction_for(&state).is_some(), "pin draws at the new centre");
+    }
+
+    #[test]
+    fn toggle_done_toast_earns_hearts_and_undoes() {
+        let mut room = Some(room_with_two());
+        let id = room.as_ref().unwrap().missions[1].id.clone();
+        let toast = toggle_done_toast(&mut room, &id).unwrap();
+        assert_eq!(toast, "Quest done - 3 hearts earned.");
+        assert_eq!(room.as_ref().unwrap().hearts_earned(), 3);
+        let toast = toggle_done_toast(&mut room, &id).unwrap();
+        assert_eq!(toast, "Quest marked not done.");
+        assert_eq!(room.as_ref().unwrap().hearts_earned(), 0);
+        assert_eq!(toggle_done_toast(&mut room, "no-such-id"), None);
+        let mut none: Option<Room> = None;
+        assert_eq!(toggle_done_toast(&mut none, &id), None);
+    }
+
+    #[test]
+    fn search_result_sets_the_pin_not_just_the_label() {
+        // v0.2.1 regression: search showed "Pinned: Miami Beach"
+        // but the pin was never set, so SHARE failed with
+        // "Pick a location first". apply_place_to_state must set
+        // centre AND pin, and a place with no coordinates sets none.
+        let mut state = SharedState::default();
+        assert!(state.pin.is_none());
+        let place = crate::map::Place {
+            display_name: "Miami Beach, Florida, United States".into(),
+            lat: "25.7907".into(),
+            lon: "-80.1300".into(),
+        };
+        assert_eq!(apply_place_to_state(&mut state, &place), Some((25.7907, -80.13)));
+        assert_eq!(state.pin, Some((25.7907, -80.13)));
+        assert_eq!(state.centre_lat, 25.7907);
+        assert!(pin_fraction_for(&state).is_some());
+        let bad = crate::map::Place {
+            display_name: "Nowhere".into(),
+            lat: "not-a-number".into(),
+            lon: "also-not".into(),
+        };
+        let mut state2 = SharedState::default();
+        assert_eq!(apply_place_to_state(&mut state2, &bad), None);
+        assert!(state2.pin.is_none());
+    }
+
+    #[test]
+    fn avatar_initial_and_pin_fraction_move_with_pan() {
+        // v0.2.2: avatar initial is the sender's first letter,
+        // uppercased, on typing and on rejoin; "?" only when empty.
+        assert_eq!(avatar_initial_for("Test Sender"), "T");
+        assert_eq!(avatar_initial_for("lucia"), "L");
+        assert_eq!(avatar_initial_for(""), "?");
+        // A pin at the centre draws at (0.5, 0.5); after panning
+        // the centre away, the same pin draws off-centre (and the
+        // fraction helper, not a fixed centre, is what the UI uses).
+        let mut state = SharedState::default();
+        state.pin = Some((DEFAULT_LAT, DEFAULT_LON));
+        let (fx, fy) = pin_fraction_for(&state).expect("centre pin on screen");
+        assert!((fx - 0.5).abs() < 1e-6 && (fy - 0.5).abs() < 1e-6);
+        state.centre_lat = DEFAULT_LAT + 0.01;
+        let (fx2, fy2) = pin_fraction_for(&state).expect("pin still on screen after a small pan");
+        assert!(fy2 > 0.5, "pin should draw below centre after panning north, got {fy2}");
+        assert!((fx2 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tile_cache_stores_returns_and_stays_bounded() {
+        // v0.2.3: panning/zooming back must hit the cache instead
+        // of re-fetching, and the cache must never grow without
+        // bound (a failed tile is never cached — see refresh_tiles).
+        let mut state = SharedState::default();
+        assert!(cached_tile(&state, 14, 4458, 6715, 1).is_none());
+        let tile = crate::tiles::blank_tile();
+        store_tile(&mut state, 14, 4458, 6715, 1, tile);
+        assert!(cached_tile(&state, 14, 4458, 6715, 1).is_some());
+        assert!(cached_tile(&state, 15, 4458, 6715, 1).is_none(), "a different zoom is a different tile");
+        assert!(cached_tile(&state, 14, 4459, 6715, 1).is_none(), "a different cell is a different tile");
+        for x in 0..200u32 {
+            store_tile(&mut state, 14, x, 6715, 1, crate::tiles::blank_tile());
+        }
+        assert!(state.tile_cache.len() <= 128, "cache must stay bounded, got {}", state.tile_cache.len());
+    }
+
+    #[test]
+    fn tile_load_state_never_clears_loading_while_tiles_missing() {
+        // v0.3.2 root cause: the 0.3.1 first open cleared
+        // map-loading once its 2-attempt retry budget was spent,
+        // while the right column was STILL pink — no overlay, no
+        // further attempt. The new state machine must keep
+        // loading true until every tile lands, and owe a retry
+        // whenever a refresh ends with failures.
+        let mut load = TileLoadState::default();
+        // Simulate the first open: 9 misses, 6 land, 3 fail
+        // (the right column, indices 2, 5, 8).
+        load.start(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(load.is_loading(), "loading while 9 tiles are missing");
+        for i in [0, 1, 3, 4, 6, 7] {
+            load.complete(i, true);
+        }
+        assert!(load.is_loading(), "loading while 3 tiles are still missing");
+        for i in [2, 5, 8] {
+            load.complete(i, false);
+        }
+        // All 9 finished, 3 failed: a retry is owed, and
+        // refresh_tiles schedules it (setting retry_scheduled,
+        // as the real code does) — loading must stay up while
+        // that retry is pending.
+        assert!(load.needs_retry(), "3 failed tiles owe a retry");
+        assert!(load.should_retry(), "budget (12) is not spent yet");
+        load.retry_scheduled = true;
+        assert!(load.is_loading(), "loading must stay up while a retry is scheduled");
+        // The retry refresh starts: the 3 failed tiles are
+        // missing again, loading stays true.
+        load.start(&[2, 5, 8]);
+        assert!(load.is_loading());
+        assert!(!load.needs_retry(), "a refresh in flight owes no retry yet");
+        for i in [2, 5, 8] {
+            load.complete(i, true);
+        }
+        assert!(!load.is_loading(), "loading clears only once every tile has landed");
+        assert!(!load.needs_retry());
+    }
+
+    #[test]
+    fn tile_load_state_stops_retrying_after_budget() {
+        // A permanently failing tile must not retry forever:
+        // after 12 attempts the budget is spent and loading
+        // clears (the blank grid remains, and a pan/zoom/open
+        // re-refreshes). The budget resets on a new start only
+        // when the caller resets `attempts` (pan/zoom/open).
+        let mut load = TileLoadState::default();
+        load.start(&[2]);
+        load.complete(2, false);
+        assert!(load.should_retry());
+        load.attempts = TILE_RETRY_BUDGET;
+        assert!(!load.should_retry(), "budget spent: no more auto-retries");
+        assert!(load.needs_retry(), "a retry is still owed, just not automatic");
+        // A fresh refresh replaces the pending set wholesale,
+        // so a stale completion can never clear the new one.
+        load.start(&[0, 1, 2]);
+        assert_eq!(load.pending.len(), 3);
+        assert!(load.failed.is_empty(), "a new start clears the old failures");
+        assert!(!load.retry_scheduled);
+    }
+
+    #[test]
+    fn tile_load_state_reports_failure_after_budget_not_before() {
+        // v0.3.3: after the budget is spent with tiles still
+        // missing, the UI must show the failure state ("tap to
+        // retry") instead of spinning "Loading map..." forever.
+        // Before the budget is spent it must NOT report failed.
+        let mut load = TileLoadState::default();
+        load.start(&[2, 5, 8]);
+        for i in [2, 5, 8] {
+            load.complete(i, false);
+        }
+        assert!(load.needs_retry());
+        assert!(!load.is_failed(), "budget not spent yet: still loading/retrying, not failed");
+        assert_eq!(load.failed_indices(), vec![2, 5, 8]);
+        load.attempts = TILE_RETRY_BUDGET;
+        assert!(load.is_failed(), "budget spent with failures: load has failed");
+        assert!(!load.is_loading(), "a failed load no longer shows the loading overlay");
+        // All tiles landing clears the failure.
+        load.start(&[2, 5, 8]);
+        assert!(!load.is_failed(), "a fresh refresh clears the failure state");
+        for i in [2, 5, 8] {
+            load.complete(i, true);
+        }
+        assert!(!load.is_failed());
+        assert!(!load.needs_retry());
+    }
+
+    #[test]
+    fn sheet_summary_elides_long_pinned_line() {
+        // v0.3.2: the collapsed "Pinned:" line truncated mid-word
+        // at the right edge ("Pinned: 1026, 18th Street, Miami
+        // Beach, Miami-[") with no "...". A full reverse-geocoded
+        // address must elide cleanly.
+        let long = "1026, 18th Street, Miami Beach, Miami-Dade County, Florida, 33139, United States";
+        let (line1, _) = sheet_summary(true, long, "");
+        assert!(line1.ends_with("..."), "long pinned line must end with ..., got {line1}");
+        assert!(line1.chars().count() <= 56, "pinned line must fit, got {}", line1.chars().count());
+        assert!(line1.starts_with("Pinned: 1026"), "elision keeps the start, got {line1}");
+        // Short labels pass through whole, no spurious "...".
+        let (short, _) = sheet_summary(true, "Miami Beach", "");
+        assert_eq!(short, "Pinned: Miami Beach");
+        assert_eq!(elide_text("", 56), "");
+        assert_eq!(elide_text("abc", 56), "abc");
+    }
+
+    #[test]
+    fn tile_px_for_window_falls_back_when_window_not_yet_sized() {
+        // v0.3.7 root cause of the 0.3.6 blank map: on Android
+        // the window is 0x0 when android_main runs (before
+        // ui.run()), so a naive window-width/3 is 0 -> clamped
+        // to 1px, and refresh_tiles never rewrote map-tile-px
+        // — every tile rendered 1x1px, invisible, while the
+        // fetches "succeeded". An unsized window must fall back
+        // to the 480px-phone default (160px), never 1px.
+        assert_eq!(tile_px_for_window(0.0), 160.0, "0-width window must fall back to 160px, not 1px");
+        assert_eq!(tile_px_for_window(50.0), 160.0, "a 50px window is not sized yet either");
+        assert_eq!(tile_px_for_window(99.0), 160.0);
+        assert_eq!(tile_px_for_window(480.0), 160.0, "480px phone -> 160px tiles");
+        // v0.3.25: capped at 176 — wide screens show MORE tiles
+        // instead of stretching three across the display.
+        assert_eq!(tile_px_for_window(1080.0), 176.0, "wide window -> capped 176px tiles");
+        assert_eq!(tile_px_for_window(720.0), 176.0);
+        assert_eq!(tile_px_for_window(411.0), 137.0, "typical phone unchanged");
+        assert_eq!(tile_px_for_window(320.0), 112.0, "small phone floor");
+    }
+
+    #[test]
+    fn tile_model_geometry_uses_the_same_tile_px_as_the_property() {
+        // v0.3.7: the second half of the 0.3.6 regression — the
+        // model x/y positions were built from the live tile_px
+        // while the Slint Image width/height bound to the stale
+        // map-tile-px property (1px on Android). The model
+        // geometry MUST use one tile_px, and refresh_tiles must
+        // write that same value to map-tile-px (asserted by the
+        // build script: `set_map_tile_px(tile_px)` inside
+        // refresh_tiles). v0.3.15: the model is now the CENTRED
+        // grid — 4 columns, centre tile at (col 2, row rows/2),
+        // whose top-left is (centre_tile_x, centre_tile_y).
+        // This test pins the model side: 8 cells (4 cols x 2
+        // rows) at 160px with the centre tile at (320, 160)
+        // sit square, adjacent, no gaps, no overlap.
+        let blank = blank_tile().to_slint_image();
+        let model = build_tile_model(vec![blank; 8], 160.0, 2, 4, 320.0, 160.0);
+        assert_eq!(model.row_count(), 8);
+        let expected = [
+            (0.0, 0.0), (160.0, 0.0), (320.0, 0.0), (480.0, 0.0),
+            (0.0, 160.0), (160.0, 160.0), (320.0, 160.0), (480.0, 160.0),
+        ];
+        for (i, (x, y)) in expected.iter().enumerate() {
+            let tile = model.row_data(i).expect("model must have a row per cell");
+            assert_eq!((tile.x, tile.y), (*x, *y), "cell {i} must sit at ({x}, {y})");
+        }
+        // The centred grid and the 3-column grid agree on the
+        // centre tile, so the seam guarantees still hold.
+        let centred = crate::tiles::tile_grid_centred(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM, 8);
+        let sized = tile_grid_sized(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM, 8);
+        assert_eq!(centred[(8 / 2) * 4 + 2], sized[(8 / 2) * 3 + 1]);
+    }
+
+    #[test]
+    fn pin_latlon_round_trips_through_share_and_rejoin_unchanged() {
+        // v0.3.15: the Ramus 0.3.14 pin mismatch — at drop the
+        // pin rendered next to NW 29th/30th Street while its
+        // label said "318, Northwest 10th Street", and after
+        // rejoin it rendered next to Moore Park / NW 34th
+        // Street. The tap's lat/lon must be the lat/lon of the
+        // street the pin visibly sits on, and rejoin must
+        // restore the SAME spot: drop a pin by tapping the map
+        // (centred math), share it, serialise the room, load
+        // it back, restore — the pin lat/lon must be identical
+        // at every step, and after restore it must draw at the
+        // same fraction it was dropped at.
+        let mut st = SharedState::default();
+        // Tap at (0.3, 0.4) of the map rectangle.
+        let (lat, lon) = latlon_from_map_fraction_centred_sized(
+            st.centre_lat, st.centre_lon, st.zoom,
+            st.map_visible_width_tiles as f64,
+            st.map_visible_height_tiles as f64, 0.3, 0.4,
+        );
+        st.pin = Some((lat, lon));
+        let (fx0, fy0) = pin_fraction_for(&st).expect("dropped pin is on screen");
+        assert!((fx0 - 0.3).abs() < 1e-6 && (fy0 - 0.4).abs() < 1e-6, "pin must draw at its tap spot, got ({fx0}, {fy0})");
+        // Share it: the room stores exactly this lat/lon.
+        let room = build_shared_room(
+            "Test Sender", "Test Partner", "Buy her flowers", "",
+            QuestType::Gifts, Reward::Two,
+            Some("318, Northwest 10th Street".to_string()),
+            st.pin, "", None,
+        )
+        .expect("share with a pin must succeed");
+        let m = &room.missions[0];
+        assert_eq!((m.lat, m.lon), (Some(lat), Some(lon)));
+        // Serialise + load back (what storage does), restore.
+        let json = serde_json::to_string(&room).unwrap();
+        let back: Room = serde_json::from_str(&json).unwrap();
+        let mut st2 = SharedState::default();
+        let label = restore_room_pin_state(&mut st2, &back);
+        assert_eq!(label.as_deref(), Some("318, Northwest 10th Street"));
+        assert_eq!(st2.pin, Some((lat, lon)), "rejoin must restore the exact pin lat/lon");
+        assert_eq!((st2.centre_lat, st2.centre_lon), (lat, lon), "rejoin recentres on the pin");
+        let (fx1, fy1) = pin_fraction_for(&st2).expect("restored pin is on screen");
+        assert!((fx1 - 0.5).abs() < 1e-6 && (fy1 - 0.5).abs() < 1e-6, "restored pin draws at the screen centre it was recentred on, got ({fx1}, {fy1})");
+        // And the rendered position matches the label coords:
+        // the pin's lat/lon, converted back through the tile
+        // grid, sits in the same tile the label names — the
+        // fraction round-trips through the centred grid.
+        let (fx2, fy2) = map_fraction_from_latlon_centred_sized(
+            st2.centre_lat, st2.centre_lon, st2.zoom,
+            st2.map_visible_width_tiles as f64,
+            st2.map_visible_height_tiles as f64, lat, lon,
+        )
+        .expect("pin at centre is on screen");
+        assert!((fx2 - 0.5).abs() < 1e-6 && (fy2 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn centre_for_grid_reads_under_one_lock() {
+        // v0.3.16 regression test for the 0.3.15 launch ANR:
+        // refresh_tiles used to pass three separate
+        // `state.lock().unwrap()` calls as arguments to
+        // grid_centre_fraction; the MutexGuard temporaries live
+        // until the end of the call expression, so the main
+        // thread deadlocked on itself before the first [tile]
+        // log and the app never reached ui.run() (Android ANR
+        // "no focused window", desktop hang with zero output).
+        // centre_for_grid must read the centre under ONE lock
+        // and return the live values — calling it must return,
+        // never block. (A test written with the old triple-lock
+        // pattern would hang the test runner the same way.)
+        let state = Mutex::new(SharedState::default());
+        let (lat, lon, zoom) = centre_for_grid(&state);
+        assert_eq!((lat, lon, zoom), (DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM));
+        {
+            let mut s = state.lock().unwrap();
+            s.centre_lat = 25.8050;
+            s.centre_lon = -80.1800;
+            s.zoom = 17;
+        }
+        assert_eq!(centre_for_grid(&state), (25.8050, -80.1800, 17));
+    }
+
+    #[test]
+    fn logical_size_divides_physical_by_scale_factor() {
+        // v0.3.17: Window::size() is physical; the layout is
+        // logical. The Ramus device is 720x1616 physical at
+        // scale ~1.69, so its logical size is ~426x956.
+        let (w, h) = logical_size_from_physical(720.0, 1616.0, 1.69);
+        assert!((w - 426.0).abs() < 1.0, "logical width, got {w}");
+        assert!((h - 956.0).abs() < 1.0, "logical height, got {h}");
+        // Desktop (scale 1.0): physical == logical, unchanged.
+        assert_eq!(logical_size_from_physical(480.0, 900.0, 1.0), (480.0, 900.0));
+        // Degenerate scale (window not yet created): fall back
+        // to 1.0 instead of dividing by zero.
+        assert_eq!(logical_size_from_physical(720.0, 1616.0, 0.0), (720.0, 1616.0));
+        assert_eq!(logical_size_from_physical(720.0, 1616.0, -1.0), (720.0, 1616.0));
+    }
+
+    #[test]
+    fn ramus_grid_centre_is_the_screen_centre() {
+        // v0.3.17 regression test for the 0.3.16 pin/label bias:
+        // with the PHYSICAL size (720x1616) refresh_tiles
+        // computed tile_px = 240 and put the grid centre at
+        // logical (360, 808) — off the window centre — so every
+        // tile rendered 1.69x too big and the content at a tap
+        // sat ~1.4 tiles north of the pin math's lat/lon
+        // (label ~12 blocks south of the tapped street). With
+        // the LOGICAL size the grid must be centred on the
+        // window centre, at the tile size the layout uses.
+        let (win_w, win_h) = logical_size_from_physical(720.0, 1616.0, 1.69);
+        let tile_px = tile_px_for_window(win_w);
+        assert!((tile_px - 142.0).abs() < 1.0, "tile_px must be ~142 logical, got {tile_px}");
+        assert!(tile_px < 200.0, "tile_px 240 is the physical-size bug, got {tile_px}");
+        let rows = rows_for_height(win_h, tile_px);
+        assert_eq!(rows, 9);
+        let (frac_x, frac_y) = grid_centre_fraction(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM);
+        let centre_tile_x = win_w / 2.0 - frac_x as f32 * tile_px;
+        let centre_tile_y = win_h / 2.0 - frac_y as f32 * tile_px;
+        // The centre lat/lon renders at the centre tile's
+        // fractional offset: exactly the window centre.
+        let centre_x = centre_tile_x + frac_x as f32 * tile_px;
+        let centre_y = centre_tile_y + frac_y as f32 * tile_px;
+        assert!((centre_x - win_w / 2.0).abs() < 0.5, "grid centre x, got {centre_x} for win_w {win_w}");
+        assert!((centre_y - win_h / 2.0).abs() < 0.5, "grid centre y, got {centre_y} for win_h {win_h}");
+        // And the visible height the pin math uses is the
+        // logical height in tiles (same ratio as before — the
+        // bug was the RENDER size, not this ratio).
+        let visible = win_h / tile_px;
+        assert!((visible - 6.73).abs() < 0.05, "visible height tiles, got {visible}");
+    }
+
+    #[test]
+    fn ramus_pin_round_trips_at_logical_geometry() {
+        // v0.3.17: the full chain at the Ramus geometry, with
+        // every size derived from the LOGICAL window size (the
+        // fix) — a tap at (0.43, 0.56) must store the lat/lon
+        // of the street rendered there AND draw back at the
+        // same fractions, so the pin sits on its label's
+        // street; and after a rejoin (centre = pin) it must
+        // draw at exactly (0.5, 0.5). With the physical-size
+        // geometry this round-trip still held in Rust (the pin
+        // math was self-consistent) while the RENDERED tiles
+        // were 1.69x too big — so this test pins the geometry
+        // the render uses, not just the math.
+        let (win_w, win_h) = logical_size_from_physical(720.0, 1616.0, 1.69);
+        let tile_px = tile_px_for_window(win_w);
+        let visible = win_h / tile_px;
+        let mut st = SharedState::default();
+        st.map_visible_height_tiles = visible;
+        let (lat, lon) = latlon_from_map_fraction_centred_sized(
+            DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM, 3.0, visible as f64, 0.43, 0.56,
+        );
+        // The stored lat/lon is the Ramus 0.3.16 ground truth:
+        // it reverse-geocodes to the golf club / Alton Rd area
+        // (~26th St), NOT Española Way (~14th St) — the label
+        // the buggy render produced for this tap.
+        assert!((lat - 25.7867).abs() < 0.001, "tap lat, got {lat}");
+        assert!((lon - (-80.1323)).abs() < 0.001, "tap lon, got {lon}");
+        st.pin = Some((lat, lon));
+        let (fx, fy) = pin_fraction_for(&st).expect("pin is on screen");
+        assert!((fx - 0.43).abs() < 1e-6 && (fy - 0.56).abs() < 1e-6, "pin must draw at its tap spot, got ({fx}, {fy})");
+        // Rejoin: centre = pin, pin draws at the centre.
+        st.centre_lat = lat;
+        st.centre_lon = lon;
+        let (fx2, fy2) = pin_fraction_for(&st).expect("restored pin is on screen");
+        assert!((fx2 - 0.5).abs() < 1e-6 && (fy2 - 0.5).abs() < 1e-6, "restored pin draws at screen centre, got ({fx2}, {fy2})");
+    }
+
+    #[test]
+    fn rejoin_round_trip_keeps_done_state() {
+        // A room saved with a done quest loads back done, so the
+        // progress view survives rejoin-by-code.
+        let mut room = room_with_two();
+        let id = room.missions[0].id.clone();
+        room.toggle_done(&id);
+        let json = serde_json::to_string(&room).unwrap();
+        let back: Room = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.done_count(), 1);
+        assert_eq!(back.hearts_earned(), 1);
+        assert_eq!(back.progress_text(), "1 of 2 done - 1 hearts earned");
+    }
+
+    #[test]
+    fn rejoin_restores_pin_from_live_quest() {
+        // v0.3.12: rejoining a room with a live pinned quest
+        // restores the pin AND recentres the map on it, and the
+        // location label comes back too. The 0.3.11 Ramus test
+        // could not tell whether rejoin restored pins at all
+        // (the only quest had been deleted first), so this pins
+        // the behaviour in a unit test.
+        let mut room = Room::new("DROP-AAAA-AAAA-AAAA".into(), "Lucia".into(), "Jay".into());
+        room.missions.push(Mission::new(
+            "Flowers".into(),
+            "".into(),
+            QuestType::Gifts,
+            Reward::Two,
+            Some("Northwest 3rd Court".into()),
+            Some(25.8050),
+            Some(-80.1800),
+        ));
+        let mut st = SharedState::default();
+        let label = restore_room_pin_state(&mut st, &room);
+        assert_eq!(label.as_deref(), Some("Northwest 3rd Court"));
+        assert_eq!(st.pin, Some((25.8050, -80.1800)));
+        assert_eq!(st.centre_lat, 25.8050);
+        assert_eq!(st.centre_lon, -80.1800);
+    }
+
+    #[test]
+    fn rejoin_restores_pin_from_later_quest_when_first_has_none() {
+        // The restore takes the FIRST pinned mission, not
+        // necessarily the first mission: an unpinned quest
+        // first must not stop the pinned second one.
+        let mut room = Room::new("DROP-AAAA-AAAA-AAAA".into(), "Lucia".into(), "Jay".into());
+        room.missions.push(Mission::new(
+            "Coffee".into(),
+            "".into(),
+            QuestType::Food,
+            Reward::One,
+            None,
+            None,
+            None,
+        ));
+        room.missions.push(Mission::new(
+            "Flowers".into(),
+            "".into(),
+            QuestType::Gifts,
+            Reward::Two,
+            Some("Northwest 3rd Court".into()),
+            Some(25.8050),
+            Some(-80.1800),
+        ));
+        let mut st = SharedState::default();
+        let label = restore_room_pin_state(&mut st, &room);
+        assert_eq!(label.as_deref(), Some("Northwest 3rd Court"));
+        assert_eq!(st.pin, Some((25.8050, -80.1800)));
+    }
+
+    #[test]
+    fn rejoin_clears_stale_pin_when_room_has_no_pinned_quest() {
+        // v0.3.12: the 0.3.11 symptom (default centre, no pin
+        // after rejoin) was legitimate there — the room's only
+        // quest had been deleted — but the old code left
+        // pin/centre/label untouched when no pinned mission
+        // existed, so a stale pin from a previous room would
+        // have survived the rejoin. A pin-less room now clears
+        // the pin and recentres on the default, and reports no
+        // label (the caller sets location_label to "").
+        let room = room_with_two();
+        let mut st = SharedState::default();
+        st.pin = Some((25.8050, -80.1800));
+        st.centre_lat = 25.8050;
+        st.centre_lon = -80.1800;
+        let label = restore_room_pin_state(&mut st, &room);
+        assert_eq!(label, None);
+        assert_eq!(st.pin, None);
+        assert_eq!(st.centre_lat, DEFAULT_LAT);
+        assert_eq!(st.centre_lon, DEFAULT_LON);
+    }
+
+    #[test]
+    fn search_focus_log_line_is_stable_and_greppable() {
+        // v0.3.14: the Ramus proof string. After a tap on the
+        // top search bar, logcat must show exactly this line
+        // with has-focus=true BEFORE any typing — it is the
+        // only proof the tap landed Slint focus on the search
+        // TextInput (Ramus 0.3.13: keyboard up, field empty,
+        // "iMiamiMiami" stranded in the composing buffer).
+        // has-focus=false after a tap means focus is
+        // elsewhere and the Android IME path cannot run.
+        assert_eq!(
+            search_focus_log_line(true, 5),
+            "[focus] search has-focus=true query_len=5"
+        );
+        assert_eq!(
+            search_focus_log_line(false, 0),
+            "[focus] search has-focus=false query_len=0"
+        );
+        // The tag must stay "[focus] search" so one grep
+        // finds both the focus line and the edited line.
+        assert!(search_focus_log_line(true, 0).starts_with("[focus] search "));
+    }
+
+    #[test]
+    fn rejoin_restores_pin_but_no_label_when_quest_has_none() {
+        // A pinned quest with no location label still restores
+        // the pin and centre — it just reports no label, so the
+        // caller clears any stale label instead of keeping it.
+        let mut room = Room::new("DROP-AAAA-AAAA-AAAA".into(), "Lucia".into(), "Jay".into());
+        room.missions.push(Mission::new(
+            "Flowers".into(),
+            "".into(),
+            QuestType::Gifts,
+            Reward::Two,
+            None,
+            Some(25.8050),
+            Some(-80.1800),
+        ));
+        let mut st = SharedState::default();
+        let label = restore_room_pin_state(&mut st, &room);
+        assert_eq!(label, None);
+        assert_eq!(st.pin, Some((25.8050, -80.1800)));
+        assert_eq!(st.centre_lat, 25.8050);
+    }
+
+    #[test]
+    fn fling_velocity_from_samples() {
+        // v0.3.23: a fast drag (600px over 100ms) is a fling
+        // (~6000 px/s, clamped to 4000 by the caller); a slow
+        // drag (10px over 100ms) is 100 px/s — below the 200
+        // px/s fling threshold, so the map just stops.
+        let t0 = std::time::Instant::now();
+        let samples = vec![
+            (t0, 0.0, 0.0),
+            (t0 + std::time::Duration::from_millis(50), 300.0, 0.0),
+            (t0 + std::time::Duration::from_millis(100), 300.0, 0.0),
+        ];
+        let (vx, vy) = fling_velocity(&samples).expect("enough samples");
+        assert!((vx - 6000.0).abs() < 1.0, "vx={vx}");
+        assert_eq!(vy, 0.0);
+        let slow = vec![
+            (t0, 0.0, 0.0),
+            (t0 + std::time::Duration::from_millis(100), 10.0, 0.0),
+        ];
+        let (vx, _) = fling_velocity(&slow).expect("enough samples");
+        assert!((vx - 100.0).abs() < 1.0, "vx={vx}");
+        // v0.3.24: bunched samples — the Ramus 0.3.23 no-glide.
+        // A fast flick whose moved events arrive coalesced (2
+        // samples 5ms apart, 100px) must still be a fling:
+        // 100px over the fixed 0.15s window is ~667 px/s.
+        // A single coalesced sample with a real displacement
+        // (300px) is 2000 px/s. No samples at all is None.
+        let bunched = vec![
+            (t0, 0.0, 0.0),
+            (t0 + std::time::Duration::from_millis(5), 100.0, 0.0),
+        ];
+        let (vx, _) = fling_velocity(&bunched).expect("bunched samples");
+        assert!((vx - 666.7).abs() < 1.0, "vx={vx}");
+        let single = vec![(t0, 300.0, 0.0)];
+        let (vx, _) = fling_velocity(&single).expect("single sample");
+        assert!((vx - 2000.0).abs() < 1.0, "vx={vx}");
+        assert!(fling_velocity(&[]).is_none());
+    }
+
+    #[test]
+    fn tile_cache_keys_separate_supersample_factors() {
+        // v0.3.25: a 256 tile and its 512 composite are different
+        // cache entries — serving one where the other belongs is
+        // either blur (256 in a sharp cell) or wasted memory.
+        let mut state = SharedState::default();
+        store_tile(&mut state, 15, 100, 200, 1, blank_tile());
+        assert!(cached_tile(&state, 15, 100, 200, 1).is_some());
+        assert!(cached_tile(&state, 15, 100, 200, 2).is_none());
+        let comp = crate::tiles::composite_children([
+            &blank_tile(), &blank_tile(), &blank_tile(), &blank_tile(),
+        ]).unwrap();
+        store_tile(&mut state, 15, 100, 200, 2, comp);
+        assert_eq!(cached_tile(&state, 15, 100, 200, 2).unwrap().width, 512);
+        assert_eq!(cached_tile(&state, 15, 100, 200, 1).unwrap().width, 256);
+    }
+}
+
