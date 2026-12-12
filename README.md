@@ -163,6 +163,33 @@ Package id: `com.raggedybluebox.gtamissions`
 App name: `Quest Drop` · Version: `0.3.26`
 Min SDK 26 · Target SDK 35
 
+## Live links — the plan (in preparation, Dec 12, 2026)
+
+Share links today are snapshots: the quest lives inside the link itself.
+The next step is **live links** — the same link updates when a new pin is
+added, and the map updates for both people. Pins stay on the map, add
+another pin and another, both people can add pins, and inside the link is
+a little map with all the pins and every description. A new link is
+generated only when the creator removes every single pin; then the whole
+link and all pins are removed and everything resets.
+
+How it stays private: the link carries a random room id and a secret key
+in the part after the `#`, which browsers never send to any server. The
+app scrambles (encrypts) the room with that key before uploading, so the
+sync server only ever holds ciphertext it cannot read — no names, no quest
+text, no pin locations. The partner's app or the link page unscrambles it
+locally. Anyone with the full link can open it whenever it was created;
+nobody else can find or read the room. It stays a link between two people.
+
+Status: design, sync server code, and deployment runbook are prepared in
+[`server/`](server/) (see [`server/DESIGN.md`](server/DESIGN.md) and
+[`server/RUNBOOK.md`](server/RUNBOOK.md)). Host: Cloudflare Workers + D1
+free plan under RaggedyBlueBox's account — no payment method required.
+Remaining: create the free Cloudflare account, deploy the sync server,
+integrate sync into the app and hosted page in the build after v0.3.27,
+and verify live end to end. Snapshot links and DROP- pairing codes keep
+working exactly as they do today.
+
 ## v0.3.26 — hosted https share links, open-source repo (Dec 12, 2026)
 
 The v0.3.25 Ramus test found the one headline that did not pass:

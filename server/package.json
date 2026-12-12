@@ -1,0 +1,17 @@
+{
+  "description": "Quest Drop live-link sync server: end-to-end encrypted room ciphertext on Cloudflare Workers + D1. MIT, RaggedyBlueBox.",
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "name": "quest-drop-sync",
+  "private": true,
+  "scripts": {
+    "db:create": "wrangler d1 create quest-drop-rooms",
+    "db:schema": "wrangler d1 execute quest-drop-rooms --remote --file=schema.sql",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
