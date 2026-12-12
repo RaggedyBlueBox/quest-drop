@@ -66,10 +66,12 @@ token works; RUNBOOK.md covers both. The one step only Yaro can do is
 creating the Cloudflare account (email verification) — Muse cannot create
 an account in his name or accept terms as him.
 
-Workload sanity: a room ciphertext is a few KB. Even 1,000 active couples
-polling every 15 seconds while the app is open is ~5,760 requests/day per
-couple-hour... in practice a handful of people: requests, reads, writes,
-and storage are orders of magnitude inside the free limits. The binding
+Workload sanity: a room ciphertext is a few KB. Polling every 15 seconds
+while the app or page is open is 240 requests/hour per person; even 100
+couples with the app open an hour a day is ~48,000 requests/day, inside
+the 100,000/day free limit, and writes are human-paced pin edits. In
+practice a handful of people: requests, reads, writes, and storage are
+orders of magnitude inside the free limits. The binding
 constraint is abuse (anyone can create rooms), addressed below.
 
 ## Encryption
