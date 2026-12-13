@@ -322,32 +322,46 @@ nofollow, textContent only, open-in-app button still targets
   rendering in a real browser (verified locally + live HTML
   checks; final hop is his phone).
 
-## Live links — the plan (in preparation, Dec 12, 2026)
+## v0.3.28 — live links + sessions history (Dec 12, 2026)
 
-Share links today are snapshots: the quest lives inside the link itself.
-The next step is **live links** — the same link updates when a new pin is
+**Live links are live.** The same share link updates when a new pin is
 added, and the map updates for both people. Pins stay on the map, add
-another pin and another, both people can add pins, and inside the link is
-a little map with all the pins and every description. A new link is
-generated only when the creator removes every single pin; then the whole
-link and all pins are removed and everything resets.
+another pin and another, both people can add pins, and inside the link
+is a little map with all the pins and every description, polling so a
+new pin appears on the already-open page. A new link is generated only
+when every single pin is removed; then the server room is deleted, the
+whole link dies for everyone, and everything resets.
 
-How it stays private: the link carries a random room id and a secret key
-in the part after the `#`, which browsers never send to any server. The
-app scrambles (encrypts) the room with that key before uploading, so the
-sync server only ever holds ciphertext it cannot read — no names, no quest
-text, no pin locations. The partner's app or the link page unscrambles it
-locally. Anyone with the full link can open it whenever it was created;
-nobody else can find or read the room. It stays a link between two people.
+How it stays private: the link
+(`https://raggedybluebox.github.io/quest-drop/#live1.<roomId>.<key>`)
+carries a random room id and a secret key in the part after the `#`,
+which browsers never send to any server. The app encrypts the room
+(AES-256-GCM) with that key before uploading, so the sync server only
+ever holds ciphertext it cannot read — no names, no quest text, no pin
+locations. The partner's app or the link page decrypts locally.
+Anyone with the full link can open it whenever it was created; nobody
+else can find or read the room. It stays a link between two people.
+Forwarding the link forwards access; removing every pin revokes it.
 
-Status: design, sync server code, and deployment runbook are prepared in
-[`server/`](server/) (see [`server/DESIGN.md`](server/DESIGN.md) and
-[`server/RUNBOOK.md`](server/RUNBOOK.md)). Host: Cloudflare Workers + D1
-free plan under RaggedyBlueBox's account — no payment method required.
-Remaining: create the free Cloudflare account, deploy the sync server,
-integrate sync into the app and hosted page in the build after v0.3.27,
-and verify live end to end. Snapshot links and DROP- pairing codes keep
-working exactly as they do today.
+Sync server: Cloudflare Workers + D1 free plan under RaggedyBlueBox's
+account, live at https://quest-drop-sync.raggedybluebox.workers.dev
+(see [`server/`](server/), [`server/DESIGN.md`](server/DESIGN.md)).
+Both people adding pins merges by pin id with tombstones, so nobody's
+pin is lost; offline, the local room keeps working and sync retries —
+no fake success. Old snapshot links, `questdrop://` links, legacy
+links, and DROP- pairing codes all still decode and open.
+
+**Sessions history.** The three-dots menu now has HISTORY and START A
+NEW SESSION, like AI chat history: every session (room, pins, link) is
+listed with names, pin count, and last activity; tap to resume it
+exactly where it left off. Starting a new session never destroys the
+old ones; removing every pin deletes that session only. History starts
+clean — no seeded or test sessions ship in the app, and every test
+link generated during development was removed server-side.
+
+Not yet verified: real-phone live-update feel and a partner-device
+round trip (creator adds a pin, partner sees it appear; partner adds
+one back; delete every pin, link ends for both).
 
 ## v0.3.26 — hosted https share links, open-source repo (Dec 12, 2026)
 

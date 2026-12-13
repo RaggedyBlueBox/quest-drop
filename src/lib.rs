@@ -15,6 +15,7 @@ pub mod bridge;
 pub mod cache;
 pub mod clipboard;
 pub mod deeplink;
+pub mod live;
 pub mod map;
 pub mod models;
 pub mod presets;

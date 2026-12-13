@@ -15,6 +15,10 @@ link fragment and never reaches any server.
 - `test/` — local handler tests + encrypt/store/fetch/decrypt/delete
   simulation. Run `npm test`.
 
-Status: prepared, not deployed. App integration lands in the build after
-0.3.27. MIT, RaggedyBlueBox. Unofficial fan-made project; not affiliated
+Status: LIVE since Dec 12, 2026 at
+https://quest-drop-sync.raggedybluebox.workers.dev (Worker `quest-drop-sync`,
+D1 `quest-drop-rooms`, free plan). App integration shipped in Quest Drop
+0.3.28: live links, sessions history, hosted page live rendering + polling.
+Verified live end to end with throwaway encrypted test rooms, deleted
+after verification. MIT, RaggedyBlueBox. Unofficial fan-made project; not affiliated
 with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.

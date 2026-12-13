@@ -81,6 +81,72 @@ pub fn load_room(dir: &Path, code: &str) -> Result<Option<Room>, String> {
     Ok(Some(room_from_json(&json)?))
 }
 
+/// One saved session for the history list (v0.3.28): a room
+/// the user can resume, like an AI chat in the history. The
+/// room file is the session; removing every pin deletes the
+/// file, so a reset session leaves history on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub code: String,
+    pub sender_name: String,
+    pub partner_name: String,
+    pub pin_count: usize,
+    pub quest_count: usize,
+    pub last_activity: chrono::DateTime<chrono::Utc>,
+}
+
+impl SessionSummary {
+    pub fn title(&self) -> String {
+        format!("{} & {}", self.sender_name, self.partner_name)
+    }
+    pub fn meta(&self) -> String {
+        let pins = if self.pin_count == 1 { "1 pin".to_string() } else { format!("{} pins", self.pin_count) };
+        format!(
+            "{pins} - {}",
+            self.last_activity.format("%b %d, %Y %I:%M %p")
+        )
+    }
+}
+
+/// Every saved session in `dir`, most recent activity first.
+/// Corrupt or partial files are skipped, never fatal. Starts
+/// clean for a real user: no seeded or test sessions ship in
+/// the app, history is only rooms this device saved.
+pub fn list_sessions(dir: &Path) -> Vec<SessionSummary> {
+    let mut sessions = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return sessions;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("room-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(json) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(room) = room_from_json(&json) else {
+            continue;
+        };
+        let last_activity = room
+            .missions
+            .iter()
+            .map(|m| m.updated_at.unwrap_or(m.created_at))
+            .max()
+            .unwrap_or(room.created_at);
+        sessions.push(SessionSummary {
+            code: room.code.clone(),
+            sender_name: room.sender_name.clone(),
+            partner_name: room.partner_name.clone(),
+            pin_count: room.missions.iter().filter(|m| m.has_pin()).count(),
+            quest_count: room.missions.len(),
+            last_activity,
+        });
+    }
+    sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+    sessions
+}
+
 /// Delete a saved room.
 pub fn delete_room(dir: &Path, code: &str) -> Result<(), String> {
     let path = room_file_path(dir, code);
@@ -128,6 +194,47 @@ mod tests {
         assert!(load_room(&dir, "DROP-AAAA-AAAA-AAAA").unwrap().is_none());
         delete_room(&dir, &room.code).unwrap();
         assert!(load_room(&dir, &room.code).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_history_resume_and_reset() {
+        // v0.3.28: two sessions saved, both listed; resuming
+        // the first keeps its pins; starting a new session
+        // leaves the old one resumable; deleting every pin
+        // (room file removed) removes only that session.
+        use crate::models::{QuestType, Reward};
+        let dir = std::env::temp_dir().join("quest-drop-test-sessions");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(list_sessions(&dir).is_empty(), "history starts clean");
+        let mut first = create_room("Lucia", "Jay");
+        first.missions.push(Mission::new(
+            "Flowers".into(), "".into(), QuestType::Gifts, Reward::Two,
+            None, Some(25.79), Some(-80.13),
+        ));
+        save_room(&dir, &first).unwrap();
+        let mut second = create_room("Lucia", "Sam");
+        second.missions.push(Mission::new(
+            "Coffee".into(), "".into(), QuestType::Food, Reward::One,
+            None, Some(25.8), Some(-80.12),
+        ));
+        second.missions.push(Mission::new(
+            "Walk".into(), "".into(), QuestType::Fitness, Reward::One,
+            None, Some(25.81), Some(-80.11),
+        ));
+        save_room(&dir, &second).unwrap();
+        let sessions = list_sessions(&dir);
+        assert_eq!(sessions.len(), 2);
+        // Resume the first: pins intact.
+        let resumed = load_room(&dir, &first.code).unwrap().expect("first resumes");
+        assert_eq!(resumed.missions.len(), 1);
+        assert!(resumed.missions[0].has_pin());
+        // Reset of the second session removes only it.
+        delete_room(&dir, &second.code).unwrap();
+        let sessions = list_sessions(&dir);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].code, first.code);
+        assert_eq!(sessions[0].pin_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -17,6 +17,11 @@ use crate::cache::{
     search_places_cached,
 };
 use crate::deeplink::{current_intent_uri, room_from_intent_uri};
+use crate::live::{
+    delete_live_state, delete_remote_room, fetch_room, load_live_state, merge_rooms,
+    parse_live_link, push_room, save_live_state, FetchOutcome, LiveState, PushOutcome,
+    SyncRoom, Tombstone,
+};
 use crate::clipboard::copy_text;
 use crate::map::{
     grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
@@ -29,17 +34,27 @@ use crate::models::{missing_field_message, missing_fields, validate_quest, Missi
 use crate::presets::preset_form_values;
 use crate::room::{create_room, rejoin_code};
 use crate::share::{decode_share_link, encode_share_link};
-use crate::storage::{default_data_dir, delete_room, load_room, save_room};
+use crate::storage::{default_data_dir, delete_room, list_sessions, load_room, save_room};
 use crate::tiles::{
     blank_tile, cached_display_tile, cols_for_width, fetch_display_tile,
     rows_for_height, supersample_factor, tile_grid_centred_cols,
     upscale_parent_tile, GradedTile,
 };
-use crate::{AppWindow, MapPin, MapTile, SentQuest};
+use crate::{AppWindow, MapPin, MapTile, SentQuest, SessionItem};
 
 #[derive(Debug, Clone)]
 pub struct SharedState {
     pub room: Option<Room>,
+    /// v0.3.28 live link state for the open room (None for a
+    /// snapshot-only room until its next share creates one).
+    pub live: Option<LiveState>,
+    /// Last ETag seen from the sync server (polling).
+    pub live_etag: Option<String>,
+    /// Bumped whenever the open room/session changes, so a
+    /// stale async sync result can never apply to a new room.
+    pub sync_gen: u64,
+    /// A sync push/fetch is in flight (poll skips meanwhile).
+    pub sync_busy: bool,
     pub centre_lat: f64,
     pub centre_lon: f64,
     pub zoom: u8,
@@ -368,6 +383,10 @@ impl Default for SharedState {
     fn default() -> Self {
         SharedState {
             room: None,
+            live: None,
+            live_etag: None,
+            sync_gen: 0,
+            sync_busy: false,
             centre_lat: DEFAULT_LAT,
             centre_lon: DEFAULT_LON,
             zoom: DEFAULT_ZOOM,
@@ -1986,15 +2005,40 @@ pub fn search_focus_log_line(focused: bool, query_len: usize) -> String {
     format!("[focus] search has-focus={focused} query_len={query_len}")
 }
 
+/// The link to show/copy for a room: the live link when the
+/// room has one (v0.3.28 — same link updates for both
+/// people), otherwise the snapshot link (old rooms until
+/// their next share creates a live identity).
+fn current_link(room: &Room, live: &Option<LiveState>) -> String {
+    match live {
+        Some(live) => live.link(),
+        None => encode_share_link(room),
+    }
+}
+
+/// Share panel: whole link + code, measured for the wrapped
+/// LinkFields (~9.5px per char, ~42 chars per line).
+fn set_share_panel(ui: &AppWindow, room: &Room, live: &Option<LiveState>) {
+    let link = current_link(room, live);
+    ui.set_share_link(link.clone().into());
+    ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
+    ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
+    ui.set_share_code(room.code.clone().into());
+    ui.set_share_code_width((room.code.chars().count() as f32 * 9.5).max(200.0));
+}
+
 /// Load a room into the UI and land on the map (v0.3.25: the
-/// ONE room-loading path — pairing code, pasted link, and a
-/// tapped share link via incoming intent all end here, so they
-/// can never drift apart). Restores or explicitly clears the
-/// pin, animates the recentre, collapses the sheet.
+/// ONE room-loading path — pairing code, pasted link, tapped
+/// share link, and resumed history session all end here, so
+/// they can never drift apart). Restores or explicitly clears
+/// the pin, animates the recentre, collapses the sheet.
+/// v0.3.28: also installs the room's live state (if any) and
+/// kicks a fetch/merge so partner pins appear.
 fn load_room_into_ui(
     weak: Weak<AppWindow>,
     state: Arc<Mutex<SharedState>>,
     loaded: Room,
+    live: Option<LiveState>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
     ui.set_sender(loaded.sender_name.clone().into());
@@ -2005,6 +2049,7 @@ fn load_room_into_ui(
     }
     ui.set_room_banner(loaded.banner().into());
     set_sent_quests(&ui, &Some(loaded.clone()));
+    set_share_panel(&ui, &loaded, &live);
     let new_centre = {
         let mut st = state.lock().unwrap();
         let old = (st.centre_lat, st.centre_lon);
@@ -2016,6 +2061,9 @@ fn load_room_into_ui(
         st.centre_lat = old.0;
         st.centre_lon = old.1;
         st.room = Some(loaded.clone());
+        st.live = live;
+        st.live_etag = None;
+        st.sync_gen += 1;
         // v0.3.27: every pin in the room renders, not just one.
         set_pin_ui(&ui, &st);
         // The press that opened the room releases onto the map;
@@ -2029,6 +2077,267 @@ fn load_room_into_ui(
     ui.set_toast(loaded.banner().into());
     ui.set_sheet_expanded(false);
     ui.set_screen(2);
+    // v0.3.28: pull partner changes for a live room.
+    spawn_sync_fetch(weak, state);
+}
+
+/// Apply a merged synced room to state + UI without clobbering
+/// the draft form (names being typed, quest being written).
+/// Sent quests, pins, banner and share panel refresh; the
+/// map recentres only when the pin set first appears.
+fn apply_synced_room(
+    weak: &Weak<AppWindow>,
+    state: &Arc<Mutex<SharedState>>,
+    sync: SyncRoom,
+    version: u64,
+    etag: Option<String>,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    let (room, live) = {
+        let mut st = state.lock().unwrap();
+        let Some(current) = st.room.clone() else { return };
+        if current.code != sync.code {
+            return;
+        }
+        let room = sync.clone().into_room(Some(&current));
+        st.room = Some(room.clone());
+        if let Some(live) = st.live.as_mut() {
+            live.version = version;
+            live.tombstones = sync.tombstones.clone();
+            live.names_updated_at = sync.names_updated_at;
+            live.dirty = false;
+        }
+        if etag.is_some() {
+            st.live_etag = etag;
+        }
+        // Draft pin follows the newest remaining quest pin.
+        if let Some(m) = room.missions.iter().rev().find(|m| m.has_pin()) {
+            st.pin = Some((m.lat.unwrap(), m.lon.unwrap()));
+        }
+        set_pin_ui(&ui, &st);
+        (room, st.live.clone())
+    };
+    let dir = default_data_dir();
+    let _ = save_room(&dir, &room);
+    if let Some(live) = &live {
+        let _ = save_live_state(&dir, &room.code, live);
+    }
+    ui.set_room_banner(room.banner().into());
+    set_sent_quests(&ui, &Some(room.clone()));
+    set_share_panel(&ui, &room, &live);
+}
+
+/// Push the open room to the sync server off-thread. Offline
+/// is honest: the local room stays, dirty stays set, the poll
+/// retries, and a toast says so — never a fake success.
+fn spawn_sync_push(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let (room, live, gen) = {
+        let mut st = state.lock().unwrap();
+        if st.sync_busy {
+            return;
+        }
+        let (Some(room), Some(live)) = (st.room.clone(), st.live.clone()) else {
+            return;
+        };
+        st.sync_busy = true;
+        (room, live, st.sync_gen)
+    };
+    std::thread::spawn(move || {
+        let sync = SyncRoom::from_room(&room, live.tombstones.clone(), live.names_updated_at);
+        let result = push_room(&live, &sync);
+        let _ = slint::invoke_from_event_loop(move || {
+            {
+                let mut st = state.lock().unwrap();
+                st.sync_busy = false;
+                if st.sync_gen != gen {
+                    return;
+                }
+            }
+            match result {
+                Ok(PushOutcome::Synced { version, room: merged }) => {
+                    eprintln!("[live] pushed version {version}");
+                    apply_synced_room(&weak, &state, merged, version, None);
+                }
+                Ok(PushOutcome::Ended) => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_toast("This live link has ended. Every pin was removed.".into());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[live] push failed: {e}");
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_toast("Saved here. Live link will sync when you are back online.".into());
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Fetch + merge partner changes off-thread (open, resume,
+/// 15s poll). Unchanged (304) is silent. A dirty local room
+/// pushes after merging.
+fn spawn_sync_fetch(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    let (room, live, etag, gen) = {
+        let mut st = state.lock().unwrap();
+        if st.sync_busy {
+            return;
+        }
+        let (Some(room), Some(live)) = (st.room.clone(), st.live.clone()) else {
+            return;
+        };
+        st.sync_busy = true;
+        (room, live, st.live_etag.clone(), st.sync_gen)
+    };
+    std::thread::spawn(move || {
+        let result = fetch_room(&live, etag.as_deref());
+        let _ = slint::invoke_from_event_loop(move || {
+            let dirty = {
+                let mut st = state.lock().unwrap();
+                st.sync_busy = false;
+                if st.sync_gen != gen {
+                    return;
+                }
+                st.live.as_ref().map(|l| l.dirty).unwrap_or(false)
+            };
+            match result {
+                Ok(FetchOutcome::Unchanged) => {
+                    if dirty {
+                        spawn_sync_push(weak, state);
+                    }
+                }
+                Ok(FetchOutcome::Room { version, room: remote, etag }) => {
+                    let local = SyncRoom::from_room(
+                        &room,
+                        live.tombstones.clone(),
+                        live.names_updated_at,
+                    );
+                    let merged = merge_rooms(&local, &remote);
+                    let changed = merged != remote;
+                    apply_synced_room(&weak, &state, merged, version, etag);
+                    if changed || dirty {
+                        // Local pins the server has not seen yet.
+                        state.lock().unwrap().live.as_mut().map(|l| l.dirty = true);
+                        spawn_sync_push(weak, state);
+                    }
+                }
+                Ok(FetchOutcome::Ended) => {
+                    // Partner removed every pin: link ended.
+                    // Keep the local copy visible; say so plainly.
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_toast("This live link has ended. Every pin was removed.".into());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[live] fetch failed: {e}");
+                    if dirty {
+                        spawn_sync_push(weak, state);
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Open a live link: fetch + decrypt off-thread, then load
+/// through the one room path. Ended links say so plainly.
+fn open_live_link(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    room_id: String,
+    key: String,
+) {
+    std::thread::spawn(move || {
+        let live = LiveState::from_link(&room_id, &key);
+        let result = fetch_room(&live, None);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match result {
+                Ok(FetchOutcome::Room { version, room: sync, etag }) => {
+                    let dir = default_data_dir();
+                    // Resume local copy (photo path, unsynced
+                    // pins) when this device already has it.
+                    let local = load_room(&dir, &sync.code).ok().flatten();
+                    let merged = match &local {
+                        Some(local_room) => {
+                            let local_live = load_live_state(&dir, &sync.code);
+                            let local_sync = SyncRoom::from_room(
+                                local_room,
+                                local_live
+                                    .as_ref()
+                                    .map(|l| l.tombstones.clone())
+                                    .unwrap_or_default(),
+                                local_live
+                                    .as_ref()
+                                    .map(|l| l.names_updated_at)
+                                    .unwrap_or(sync.names_updated_at),
+                            );
+                            merge_rooms(&local_sync, &sync)
+                        }
+                        None => sync,
+                    };
+                    let room = merged.clone().into_room(local.as_ref());
+                    let mut live = live;
+                    live.version = version;
+                    live.tombstones = merged.tombstones.clone();
+                    live.names_updated_at = merged.names_updated_at;
+                    let _ = save_room(&dir, &room);
+                    let _ = save_live_state(&dir, &room.code, &live);
+                    load_room_into_ui(weak.clone(), state.clone(), room, Some(live));
+                    state.lock().unwrap().live_etag = etag;
+                }
+                Ok(FetchOutcome::Ended) => {
+                    ui.set_toast("This live link has ended. Every pin was removed.".into());
+                }
+                Ok(FetchOutcome::Unchanged) => {}
+                Err(e) => ui.set_toast(e.into()),
+            }
+        });
+    });
+}
+
+/// Pending server deletes (offline remove-every-pin): live
+/// states whose room must still be deleted server-side so
+/// the link truly dies. Retried by the poll timer.
+fn pending_deletes_path() -> std::path::PathBuf {
+    default_data_dir().join("pending-deletes.json")
+}
+
+fn queue_pending_delete(live: &LiveState) {
+    let path = pending_deletes_path();
+    let mut list: Vec<LiveState> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    if !list.iter().any(|l| l.room_id == live.room_id) {
+        list.push(live.clone());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn retry_pending_deletes() {
+    let path = pending_deletes_path();
+    let Ok(json) = std::fs::read_to_string(&path) else { return };
+    let Ok(list) = serde_json::from_str::<Vec<LiveState>>(&json) else { return };
+    if list.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let remaining: Vec<LiveState> = list
+            .into_iter()
+            .filter(|live| delete_remote_room(live).is_err())
+            .collect();
+        if remaining.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(json) = serde_json::to_string(&remaining) {
+            let _ = std::fs::write(&path, json);
+        }
+    });
 }
 
 /// Check for an incoming share-link intent and load its room
@@ -2036,7 +2345,8 @@ fn load_room_into_ui(
 /// because android-activity has no NewIntent event — a link
 /// tapped while the app runs arrives via QuestDropActivity's
 /// setIntent and shows up here as a changed data URI. The same
-/// URI is never loaded twice.
+/// URI is never loaded twice. v0.3.28: live links fetch +
+/// decrypt; snapshot links decode locally as before.
 fn check_incoming_link(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     let Some(uri) = current_intent_uri() else { return };
     {
@@ -2046,11 +2356,17 @@ fn check_incoming_link(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         }
         st.last_intent_uri = Some(uri.clone());
     }
+    if let Some((room_id, key)) = parse_live_link(&uri) {
+        eprintln!("[live] incoming live link");
+        open_live_link(weak, state, room_id, key);
+        return;
+    }
     if let Some(room) = room_from_intent_uri(Some(&uri)) {
         eprintln!("[link] incoming share link -> room {}", room.code);
         let dir = default_data_dir();
         let _ = save_room(&dir, &room);
-        load_room_into_ui(weak, state, room);
+        let live = load_live_state(&dir, &room.code);
+        load_room_into_ui(weak, state, room, live);
     }
 }
 
@@ -2232,6 +2548,9 @@ pub fn run_ui() {
                 {
                     let mut st = s.lock().unwrap();
                     st.room = None;
+                    st.live = None;
+                    st.live_etag = None;
+                    st.sync_gen += 1;
                     st.pin = None;
                     st.centre_lat = DEFAULT_LAT;
                     st.centre_lon = DEFAULT_LON;
@@ -3071,18 +3390,25 @@ pub fn run_ui() {
                 let dir = default_data_dir();
                 match save_room(&dir, &room) {
                     Ok(_) => {
-                        // v0.3.23: measure the link/code widths
-                        // for the LinkFields (~9.5px per char at
-                        // 16px Inter) and the wrapped line count
-                        // for the link (~42 chars per line in a
-                        // ~400px field), so the whole link is
-                        // VISIBLE at once, not truncated.
-                        let link = encode_share_link(&room);
-                        ui.set_share_link(link.clone().into());
-                        ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
-                        ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
-                        ui.set_share_code(room.code.clone().into());
-                        ui.set_share_code_width((room.code.chars().count() as f32 * 9.5).max(200.0));
+                        // v0.3.28 live link: first share creates
+                        // the live identity; later shares reuse
+                        // it, so the SAME link updates for both
+                        // people. Names edited since last sync
+                        // bump names_updated_at for merge.
+                        let live = {
+                            let mut st = s.lock().unwrap();
+                            let mut live = st
+                                .live
+                                .clone()
+                                .or_else(|| load_live_state(&dir, &room.code))
+                                .unwrap_or_else(LiveState::new_room);
+                            live.dirty = true;
+                            live.names_updated_at = chrono::Utc::now();
+                            st.live = Some(live.clone());
+                            live
+                        };
+                        let _ = save_live_state(&dir, &room.code, &live);
+                        set_share_panel(&ui, &room, &Some(live));
                         ui.set_quest_title("".into());
                         ui.set_selected_preset(-1);
                         ui.set_share_error("".into());
@@ -3102,6 +3428,8 @@ pub fn run_ui() {
                         // with every earlier pin.
                         set_pin_ui(&ui, &s.lock().unwrap());
                         ui.set_toast(share_toast_for(&sender, &partner, &title, pin).into());
+                        // v0.3.28: sync the new pin live.
+                        spawn_sync_push(w.clone(), s.clone());
                     }
                     Err(e) => {
                         let msg = format!("Could not save the quest: {e}");
@@ -3120,10 +3448,23 @@ pub fn run_ui() {
         let s = state.clone();
         ui.on_delete_quest(move |id| {
             if let Some(ui) = w.upgrade() {
-                let (outcome, room_code) = {
+                let (outcome, room_code, live_before) = {
                     let mut st = s.lock().unwrap();
                     let code = st.room.as_ref().map(|r| r.code.clone());
-                    (delete_quest_from_state(&mut st, id.as_str()), code)
+                    let live_before = st.live.clone();
+                    let outcome = delete_quest_from_state(&mut st, id.as_str());
+                    // v0.3.28: tombstone the removed pin so a
+                    // partner's stale copy cannot resurrect it.
+                    if outcome != DeleteOutcome::NotFound {
+                        if let Some(live) = st.live.as_mut() {
+                            live.tombstones.push(Tombstone {
+                                id: id.to_string(),
+                                removed_at: chrono::Utc::now(),
+                            });
+                            live.dirty = true;
+                        }
+                    }
+                    (outcome, code, live_before)
                 };
                 match outcome {
                     DeleteOutcome::NotFound => {}
@@ -3134,11 +3475,11 @@ pub fn run_ui() {
                         if let Some(loaded) = loaded {
                             let dir = default_data_dir();
                             let _ = save_room(&dir, &loaded);
-                            let link = encode_share_link(&loaded);
-                            ui.set_share_link(link.clone().into());
-                            ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
-                            ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
-                            ui.set_share_code(loaded.code.clone().into());
+                            let live = s.lock().unwrap().live.clone();
+                            if let Some(live) = &live {
+                                let _ = save_live_state(&dir, &loaded.code, live);
+                            }
+                            set_share_panel(&ui, &loaded, &live);
                             set_sent_quests(&ui, &Some(loaded.clone()));
                             if let Some(m) = loaded.missions.iter().rev().find(|m| m.has_pin()) {
                                 ui.set_location_label(
@@ -3148,6 +3489,7 @@ pub fn run_ui() {
                         }
                         set_pin_ui(&ui, &s.lock().unwrap());
                         ui.set_toast("Quest deleted.".into());
+                        spawn_sync_push(w.clone(), s.clone());
                     }
                     DeleteOutcome::Reset => {
                         // Every pin removed: the whole link is
@@ -3158,6 +3500,23 @@ pub fn run_ui() {
                         if let Some(code) = room_code {
                             let dir = default_data_dir();
                             let _ = delete_room(&dir, &code);
+                            delete_live_state(&dir, &code);
+                        }
+                        // v0.3.28: every pin removed deletes the
+                        // server room too, so the link dies for
+                        // everyone. Offline deletes queue and
+                        // retry; the session leaves history now.
+                        {
+                            let mut st = s.lock().unwrap();
+                            st.live = None;
+                            st.live_etag = None;
+                            st.sync_gen += 1;
+                        }
+                        if let Some(live) = live_before {
+                            if live.version > 0 {
+                                queue_pending_delete(&live);
+                                retry_pending_deletes();
+                            }
                         }
                         ui.set_share_link("".into());
                         ui.set_share_code("".into());
@@ -3207,8 +3566,13 @@ pub fn run_ui() {
                     let _ = save_room(&dir, &loaded);
                     set_sent_quests(&ui, &Some(loaded.clone()));
                     st.room = Some(loaded);
+                    if let Some(live) = st.live.as_mut() {
+                        live.dirty = true;
+                    }
                     set_pin_ui(&ui, &st);
+                    drop(st);
                     ui.set_toast(toast.into());
+                    spawn_sync_push(w.clone(), s.clone());
                 }
             }
         });
@@ -3228,15 +3592,13 @@ pub fn run_ui() {
         let s = state.clone();
         ui.on_copy_link(move |_id| {
             if let Some(ui) = w.upgrade() {
-                if let Some(loaded) = s.lock().unwrap().room.clone() {
-                    let link = encode_share_link(&loaded);
-                    ui.set_share_link(link.clone().into());
-                    ui.set_share_code(loaded.code.clone().into());
-                    // Measure the link width + wrapped line
-                    // count for the LinkField: ~9.5px per char
-                    // at 16px Inter, ~42 chars per wrapped line.
-                    ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
-                    ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
+                let (loaded, live) = {
+                    let st = s.lock().unwrap();
+                    (st.room.clone(), st.live.clone())
+                };
+                if let Some(loaded) = loaded {
+                    let link = current_link(&loaded, &live);
+                    set_share_panel(&ui, &loaded, &live);
                     if copy_text(&link) {
                         ui.set_toast("Link copied.".into());
                     } else {
@@ -3278,7 +3640,8 @@ pub fn run_ui() {
                         let dir = default_data_dir();
                         match load_room(&dir, &normalised) {
                             Ok(Some(loaded)) => {
-                                load_room_into_ui(w.clone(), s.clone(), loaded);
+                                let live = load_live_state(&dir, &loaded.code);
+                                load_room_into_ui(w.clone(), s.clone(), loaded, live);
                             }
                             Ok(None) => {
                                 ui.set_toast("No saved room for that code on this device yet. Ask the sender for the share link.".into());
@@ -3296,16 +3659,98 @@ pub fn run_ui() {
         let s = state.clone();
         ui.on_open_link(move |link| {
             if let Some(ui) = w.upgrade() {
+                if let Some((room_id, key)) = parse_live_link(&link) {
+                    open_live_link(w.clone(), s.clone(), room_id, key);
+                    return;
+                }
                 match decode_share_link(&link) {
                     Ok(loaded) => {
                         let dir = default_data_dir();
                         if let Err(e) = save_room(&dir, &loaded) {
                             ui.set_toast(format!("Link opened, but the room could not be saved: {e}").into());
                         }
-                        load_room_into_ui(w.clone(), s.clone(), loaded);
+                        let live = load_live_state(&dir, &loaded.code);
+                        load_room_into_ui(w.clone(), s.clone(), loaded, live);
                     }
                     Err(e) => ui.set_toast(e.into()),
                 }
+            }
+        });
+    }
+
+
+    // --- v0.3.28 sessions history + start new session ---
+    // Like AI chat history: sessions are saved rooms; resume
+    // any of them, start a new one without destroying the
+    // rest. Removing every pin deletes that session only.
+    {
+        let w = weak.clone();
+        ui.on_open_history(move || {
+            if let Some(ui) = w.upgrade() {
+                let dir = default_data_dir();
+                let items: Vec<SessionItem> = list_sessions(&dir)
+                    .into_iter()
+                    .map(|s| SessionItem {
+                        title: s.title().into(),
+                        meta: s.meta().into(),
+                        code: s.code.into(),
+                    })
+                    .collect();
+                ui.set_sessions(ModelRc::new(VecModel::from(items)));
+                ui.set_screen(3);
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_resume_session(move |code| {
+            if let Some(ui) = w.upgrade() {
+                let dir = default_data_dir();
+                match load_room(&dir, code.as_str()) {
+                    Ok(Some(loaded)) => {
+                        let live = load_live_state(&dir, &loaded.code);
+                        load_room_into_ui(w.clone(), s.clone(), loaded, live);
+                    }
+                    _ => ui.set_toast("That session could not be opened.".into()),
+                }
+            }
+        });
+    }
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_start_new_session(move || {
+            if let Some(ui) = w.upgrade() {
+                // Fresh session: current room stays saved and
+                // resumable in history; names stay filled (they
+                // are the people, not the pins); next share
+                // generates a brand-new room and live link.
+                {
+                    let mut st = s.lock().unwrap();
+                    st.room = None;
+                    st.live = None;
+                    st.live_etag = None;
+                    st.sync_gen += 1;
+                    st.pin = None;
+                }
+                ui.set_room_banner("".into());
+                ui.set_share_link("".into());
+                ui.set_share_code("".into());
+                ui.set_share_error("".into());
+                ui.set_share_missing("".into());
+                ui.set_share_just_succeeded(false);
+                ui.set_quest_title("".into());
+                ui.set_quest_details("".into());
+                ui.set_location_label("".into());
+                ui.set_has_pin(false);
+                ui.set_pin_visible(false);
+                ui.set_selected_preset(-1);
+                set_sent_quests(&ui, &None);
+                set_pin_ui(&ui, &s.lock().unwrap());
+                ui.set_sheet_expanded(false);
+                ui.set_screen(2);
+                ui.set_toast("New session. Drop a pin to begin.".into());
             }
         });
     }
@@ -3354,6 +3799,24 @@ pub fn run_ui() {
             move || check_incoming_link(w.clone(), s.clone()),
         );
         // Leak: the timer must live as long as the event loop.
+        std::mem::forget(timer);
+    }
+    // v0.3.28: live poll every 15s while a live room is open
+    // (ETag, so unchanged is a cheap 304), plus retry of any
+    // queued offline server deletes. No loading UI, ever.
+    retry_pending_deletes();
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(15),
+            move || {
+                retry_pending_deletes();
+                spawn_sync_fetch(w.clone(), s.clone());
+            },
+        );
         std::mem::forget(timer);
     }
     // v0.3.25: watch for window size / scale changes (first

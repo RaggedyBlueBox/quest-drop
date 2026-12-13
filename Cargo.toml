@@ -20,7 +20,7 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 
 [package]
 name = "gta-missions"
-version = "0.3.27"
+version = "0.3.28"
 edition = "2021"
 authors = ["RaggedyBlueBox"]
 license = "MIT"
@@ -43,6 +43,12 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 rand = "0.9"
+# v0.3.28 live links: end-to-end encrypted room sync.
+# AES-256-GCM (same construction as the hosted page's
+# WebCrypto), HKDF write-token derivation, SHA-256 verifier.
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
 # Native UI: Slint with the Android backend (android-activity 0.6).
 # Default features bring the FemtoVG/OpenGL renderer — no Skia, so
 # no NDK r30 requirement. On desktop the winit backend is used.

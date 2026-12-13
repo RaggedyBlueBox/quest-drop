@@ -122,6 +122,11 @@ pub struct Mission {
     /// saved rooms (which have no `done` field) loading as not done.
     #[serde(default)]
     pub done: bool,
+    /// Last edit (done toggle) for live-link merge (v0.3.28):
+    /// when both people edit the same pin, the newer stamp
+    /// wins. Serde default keeps old rooms loading.
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl Mission {
@@ -146,12 +151,14 @@ impl Mission {
             created_at: Utc::now(),
             sent: true,
             done: false,
+            updated_at: None,
         }
     }
 
     /// Toggle completion. Returns the new state.
     pub fn toggle_done(&mut self) -> bool {
         self.done = !self.done;
+        self.updated_at = Some(Utc::now());
         self.done
     }
 

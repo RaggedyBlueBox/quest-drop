@@ -83,6 +83,14 @@ struct MapPin {
     done: bool,
 }
 
+// v0.3.28 sessions history: one saved session (room) the user
+// can resume, like an AI chat in the history list.
+struct SessionItem {
+    title: string,
+    meta: string,
+    code: string,
+}
+
 // A heart drawn as a Slint path — no unicode, no emoji, so it
 // renders on every device. Viewbox 18x18, scaled to heart-size.
 component HeartIcon inherits Rectangle {
@@ -898,7 +906,9 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.27";
+    in property <string> app-version: "0.3.28";
+    // v0.3.28 sessions history (screen 3).
+    in-out property <[SessionItem]> sessions: [];
 
     // v0.3.21: the top search pill sits BELOW the Android
     // system-bars inset, not at a hardcoded y32. Ramus 0.3.20
@@ -1376,6 +1386,10 @@ export component AppWindow inherits Window {
     callback copy-code();
     callback open-code(string);
     callback open-link(string);
+    // v0.3.28 sessions history + start new session (menu).
+    callback open-history();
+    callback resume-session(string);
+    callback start-new-session();
     callback leave-room();
     callback pick-photo();
 
@@ -1412,6 +1426,9 @@ export component AppWindow inherits Window {
             // covered), then back to the map.
             root.rejoin-code = "";
             root.rejoin-link = "";
+            root.screen = 2;
+            return true;
+        } else if (root.screen == 3) {
             root.screen = 2;
             return true;
         }
@@ -1454,7 +1471,7 @@ export component AppWindow inherits Window {
         // bar on that device is taller than 34px. The header
         // is 120px tall now (was 104px) so the title + tagline
         // still fit under the bigger inset.
-        if root.screen == 1: Rectangle {
+        if root.screen == 1 || root.screen == 3: Rectangle {
             height: 120px;
             background: Theme.bg;
             HorizontalLayout {
@@ -1488,7 +1505,7 @@ export component AppWindow inherits Window {
             }
         }
         // Pink accent bar under the header.
-        if root.screen == 1: Rectangle {
+        if root.screen == 1 || root.screen == 3: Rectangle {
             height: 3px;
             background: @linear-gradient(90deg, Theme.pink, Theme.pink-soft);
         }
@@ -1574,6 +1591,77 @@ export component AppWindow inherits Window {
                     font-size: 13px;
                 }
                 // v0.3.1: 48px nav-bar safe area, same as start.
+                Rectangle { height: 48px; }
+            }
+        }
+
+        // ---- Sessions history (v0.3.28) ----
+        // Like AI chat history: every saved session (room) is
+        // listed with names, pin count and last activity; tap
+        // to resume it exactly where it left off. Starting a
+        // new session never destroys these.
+        if root.screen == 3: ScrollView {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                alignment: start;
+                Text {
+                    text: "HISTORY";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: "Your sessions. Tap one to resume it, pins and all.";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                QButton {
+                    label: "START A NEW SESSION";
+                    primary: true;
+                    pressed => { root.start-new-session(); }
+                }
+                if root.sessions.length == 0: Text {
+                    text: "No sessions yet. Drop a pin and share a quest, and it will live here.";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                for session in root.sessions: Rectangle {
+                    height: 76px;
+                    border-radius: 16px;
+                    background: session-touch.pressed ? #1d2537 : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    session-touch := TouchArea {
+                        clicked => { root.resume-session(session.code); }
+                    }
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: session.title;
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: session.meta;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            overflow: elide;
+                        }
+                    }
+                }
+                QButton {
+                    label: "< Back";
+                    primary: false;
+                    clicked => { root.back-to-start(); }
+                }
                 Rectangle { height: 48px; }
             }
         }
@@ -3132,7 +3220,7 @@ export component AppWindow inherits Window {
                 x: root.wide ? parent.width - 696px : parent.width - 256px;
                 y: root.pill-y + 60px;
                 width: 240px;
-                height: 232px;
+                height: 344px;
                 border-radius: 20px;
                 clip: true;
                 background: Theme.surface;
@@ -3157,6 +3245,52 @@ export component AppWindow inherits Window {
                             width: parent.width - 28px;
                             height: parent.height;
                             text: "COMING BACK";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    // v0.3.28 sessions history + new session,
+                    // like AI chat history in the dropdown.
+                    Rectangle {
+                        height: 52px;
+                        border-radius: 14px;
+                        background: menu-history-touch.pressed ? #1d2537 : Theme.surface;
+                        menu-history-touch := TouchArea {
+                            clicked => {
+                                root.menu-open = false;
+                                root.open-history();
+                            }
+                        }
+                        Text {
+                            x: 14px;
+                            y: 0px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: "HISTORY";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        height: 52px;
+                        border-radius: 14px;
+                        background: menu-new-touch.pressed ? #1d2537 : Theme.surface;
+                        menu-new-touch := TouchArea {
+                            clicked => {
+                                root.menu-open = false;
+                                root.start-new-session();
+                            }
+                        }
+                        Text {
+                            x: 14px;
+                            y: 0px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: "START A NEW SESSION";
                             color: Theme.text;
                             font-size: 15px;
                             font-weight: 700;

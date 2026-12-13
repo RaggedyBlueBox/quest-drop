@@ -1,9 +1,12 @@
 # Live-link sync — deployment runbook
 
-Everything is prepared. The only steps that need Yaro are creating his free
-Cloudflare account and handing over an API token. No payment method is
-required at any point: Workers Free + D1 free tier need no credit card
-(verified Dec 12, 2026). Estimated Yaro time: about 5 minutes.
+DONE Dec 12, 2026: Yaro created the account + `quest-drop-deploy` token
+(Secure Vault), and deployment ran through the Cloudflare REST API:
+workers.dev subdomain `raggedybluebox`, D1 `quest-drop-rooms`, schema
+applied, Worker `quest-drop-sync` uploaded with D1 binding, workers.dev
+enabled. Live origin: https://quest-drop-sync.raggedybluebox.workers.dev.
+The steps below remain as the record / redeploy guide. No payment method
+was required: Workers Free + D1 free tier need no credit card.
 
 ## Yaro's steps (only he can do these)
 

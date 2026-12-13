@@ -1,11 +1,13 @@
 # Quest Drop live links — design
 
-Status: prepared Dec 12, 2026. Not deployed yet. Yaro approved live-updating
-links on a free host under his name ("Set up live links on a free host under
-my name", Dec 12, 2026, 4:17 PM MST) and asked for the host to be found and
-set up with the access already granted. App integration is the build after
-0.3.27; this document + `server/` are everything preparable without his
-hosting account.
+Status: LIVE since Dec 12, 2026. Sync origin:
+https://quest-drop-sync.raggedybluebox.workers.dev (Worker `quest-drop-sync`
++ D1 `quest-drop-rooms` on Yaro's free Cloudflare account, deployed via the
+Cloudflare REST API with his Secure Vault token). App + hosted page
+integration shipped in Quest Drop 0.3.28, with sessions history. Verified
+live end to end with throwaway encrypted test rooms (deleted after).
+Implementation note: Cloudflare weakens response ETags to `W/"<version>"`;
+app and page normalize by stripping `W/` when comparing.
 
 ## What Yaro asked for
 

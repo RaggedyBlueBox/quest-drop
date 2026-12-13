@@ -22,7 +22,7 @@
 use serde::Deserialize;
 
 /// Required Nominatim User-Agent. Identifies the app and its author.
-pub const USER_AGENT: &str = "QuestDrop/0.3.27 (RaggedyBlueBox)";
+pub const USER_AGENT: &str = "QuestDrop/0.3.28 (RaggedyBlueBox)";
 
 /// Top search bar geometry, in Slint logical px (phone layout).
 /// v0.3.10: the 0.3.9 fix for the dead top edge did NOT land

@@ -1,16 +1,16 @@
 <!doctype html>
 <!-- Quest Drop hosted share-link page. Copyright (c) 2026 RaggedyBlueBox. MIT.
      Published Dec 12, 2026 with Yaro's approval, under his GitHub name.
-     Privacy: the room payload stays in the URL fragment, so it is never
-     sent to the host or any server. This page makes zero external
-     requests (no analytics, no tracking, no external fonts/scripts/
-     images, and NO map tile servers — the mini-map is a schematic
-     drawn from the pins' own coordinates, so the area never leaks to
-     a tile host), decodes the payload locally, renders every pin on
-     the mini-map with its description, and offers a button that
-     opens the same payload in the app. Anyone with the full link can
-     open it; there is no listing of quests anywhere and nothing
-     about a quest is stored server-side. -->
+     Privacy: snapshot payloads stay in the URL fragment and are
+     never sent anywhere. Live links (#live1.<roomId>.<key>) keep
+     the key in the fragment too; the ONE external request this
+     page makes is fetching ciphertext from the Quest Drop sync
+     server (quest-drop-sync.raggedybluebox.workers.dev), which
+     holds only encrypted rooms and cannot read them. No
+     analytics, no tracking, no external fonts/scripts/images,
+     and NO map tile servers — the mini-map is a schematic drawn
+     from the pins' own coordinates. Anyone with the full link
+     can open it; there is no listing of quests anywhere. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -62,7 +62,7 @@
   <div class="minimap" id="minimap" style="display:none"></div>
   <div id="quests"></div>
   <a class="open" id="open" href="#">Open in Quest Drop</a>
-  <p class="note" id="note">No app yet? The pins and quests above are the whole mission. Nothing here was uploaded, the link itself carries them.</p>
+  <p class="note" id="note">No app yet? The pins and quests above are the whole mission. This link is private between the two of you, it is not listed anywhere.</p>
   <footer>Created by RaggedyBlueBox. Unofficial and fan-made, not affiliated with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.</footer>
 </main>
 <script>
@@ -80,13 +80,11 @@
     var y = 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
     return [x, y];
   }
-  try {
-    var b64 = frag.replace(/-/g, "+").replace(/_/g, "/");
-    while (b64.length % 4) b64 += "=";
-    var bytes = Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); });
-    var payload = JSON.parse(new TextDecoder().decode(bytes));
-    if (payload.v !== 1) throw new Error("version");
-    var room = payload.room;
+  function render(room) {
+    // Re-render from scratch (live updates replace the view).
+    document.getElementById("minimap").textContent = "";
+    document.getElementById("minimap").style.display = "none";
+    document.getElementById("quests").textContent = "";
     var missions = room.missions || [];
     document.getElementById("sub").textContent =
       room.sender_name + " sent " + room.partner_name +
@@ -151,6 +149,75 @@
       if (m.location_label) { var loc = document.createElement("p"); loc.textContent = m.location_label; card.appendChild(loc); }
       box.appendChild(card);
     });
+  }
+
+  function b64urlBytes(text) {
+    var b64 = text.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    return Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); });
+  }
+
+  // Live link: #live1.<roomId>.<key>. The key never leaves
+  // this page; the server only ever sees the room id and
+  // returns ciphertext, which WebCrypto decrypts here.
+  var live = frag.match(/^live1\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/);
+  if (live) {
+    var roomId = live[1];
+    var etag = null;
+    document.getElementById("note").textContent =
+      "This link updates live. New pins appear here on their own. It is private between the two of you, not listed anywhere.";
+    var poll = function () {
+      var headers = {};
+      if (etag) headers["If-None-Match"] = etag;
+      fetch("https://quest-drop-sync.raggedybluebox.workers.dev/v1/rooms/" + roomId,
+            { headers: headers, cache: "no-store" })
+        .then(function (res) {
+          if (res.status === 304) return null;
+          if (res.status === 404) {
+            document.getElementById("sub").textContent =
+              "This link has ended. Every pin was removed.";
+            document.getElementById("minimap").style.display = "none";
+            document.getElementById("quests").textContent = "";
+            open.style.display = "none";
+            return null;
+          }
+          if (!res.ok) throw new Error("fetch " + res.status);
+          etag = (res.headers.get("ETag") || "").replace(/^W\//, "") || etag;
+          return res.json();
+        })
+        .then(function (data) {
+          if (!data) return null;
+          return crypto.subtle.importKey(
+            "raw", b64urlBytes(live[2]), { name: "AES-GCM" }, false, ["decrypt"]
+          ).then(function (key) {
+            return crypto.subtle.decrypt(
+              { name: "AES-GCM",
+                iv: b64urlBytes(data.nonce),
+                additionalData: new TextEncoder().encode(
+                  "quest-drop-live-v1:" + roomId + ":" + data.version) },
+              key, b64urlBytes(data.ciphertext));
+          });
+        })
+        .then(function (plain) {
+          if (!plain) return;
+          render(JSON.parse(new TextDecoder().decode(plain)));
+        })
+        .catch(function () {
+          if (!etag) {
+            document.getElementById("sub").textContent =
+              "This link could not be loaded. Check your connection and reopen it.";
+          }
+        });
+    };
+    poll();
+    setInterval(poll, 15000);
+    return;
+  }
+
+  try {
+    var payload = JSON.parse(new TextDecoder().decode(b64urlBytes(frag)));
+    if (payload.v !== 1) throw new Error("version");
+    render(payload.room);
   } catch (e) {
     document.getElementById("sub").textContent = "This link could not be read.";
     open.style.display = "none";
