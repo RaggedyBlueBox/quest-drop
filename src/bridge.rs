@@ -21,20 +21,21 @@ use crate::clipboard::copy_text;
 use crate::map::{
     grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
     map_fraction_from_latlon_centred_sized, next_zoom, pan_centre,
-    pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep, Place,
-    CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM,
+    pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep,
+    GestureOutcome, MapGesture, Place, CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON,
+    DEFAULT_ZOOM,
 };
 use crate::models::{missing_field_message, missing_fields, validate_quest, Mission, QuestType, Reward, Room};
 use crate::presets::preset_form_values;
 use crate::room::{create_room, rejoin_code};
 use crate::share::{decode_share_link, encode_share_link};
-use crate::storage::{default_data_dir, load_room, save_room};
+use crate::storage::{default_data_dir, delete_room, load_room, save_room};
 use crate::tiles::{
     blank_tile, cached_display_tile, cols_for_width, fetch_display_tile,
     rows_for_height, supersample_factor, tile_grid_centred_cols,
     upscale_parent_tile, GradedTile,
 };
-use crate::{AppWindow, MapTile, SentQuest};
+use crate::{AppWindow, MapPin, MapTile, SentQuest};
 
 #[derive(Debug, Clone)]
 pub struct SharedState {
@@ -151,6 +152,32 @@ pub struct SharedState {
     /// v0.3.23: recent pan-moved samples (time, dx, dy in
     /// logical px) for the fling velocity estimate at release.
     pub pan_samples: std::collections::VecDeque<(std::time::Instant, f32, f32)>,
+    /// v0.3.27 pin-drop fix: the gesture classifier. A pin may
+    /// drop ONLY when this says CleanTap on release — pinch,
+    /// second finger, pan, long-press, and release-without-press
+    /// (sheet/header release-through) all end Ignored/Pan. The
+    /// Slint side mirrors the thresholds for pan routing; this
+    /// is the final gate before any pin moves.
+    pub gesture: MapGesture,
+    /// When the current map press went down (tap duration gate).
+    pub press_at: Option<std::time::Instant>,
+    /// v0.3.27 live pinch: cumulative scale of the pinch in
+    /// flight (1.0 = none). The tile layer scales live under
+    /// the fingers; the zoom step commits on release.
+    pub pinch_live_scale: f32,
+    /// Pin state before the most recent tap-drop, so a
+    /// double-tap zoom can put the pin back exactly where it
+    /// was — zooming must never move a pin (the first tap of
+    /// the double-tap already dropped it).
+    pub pin_before_drop: Option<Option<(f64, f64)>>,
+    pub pin_label_before_drop: String,
+    /// Bumped on every pin change; a reverse-geocode thread
+    /// only applies its label if the generation still matches
+    /// (a double-tap restore must not be overwritten by the
+    /// first tap's late label).
+    pub pin_label_gen: u64,
+    /// Zoom-scale animation generation (timer chain identity).
+    pub zoom_scale_gen: u64,
     /// v0.3.23: when the last view (centre/zoom) was last
     /// persisted to the disk cache — throttled to one write
     /// per 2s, so a drag does not fsync on every tile refresh.
@@ -376,6 +403,13 @@ impl Default for SharedState {
             centre_anim: None,
             fling: None,
             pan_samples: std::collections::VecDeque::new(),
+            gesture: MapGesture::default(),
+            press_at: None,
+            pinch_live_scale: 1.0,
+            pin_before_drop: None,
+            pin_label_before_drop: String::new(),
+            pin_label_gen: 0,
+            zoom_scale_gen: 0,
             // Long ago, so the first refresh persists the view.
             last_view_saved_at: std::time::Instant::now()
                 - std::time::Duration::from_secs(60),
@@ -603,6 +637,12 @@ pub fn pin_fraction_for(state: &SharedState) -> Option<(f64, f64)> {
 
 /// Push the pin's drawn position into the UI (and has-pin).
 /// Call after any centre / zoom / pin change.
+/// v0.3.27 persistent multi-pin room: ALSO pushes every quest
+/// pin in the room (map-pins model), so all pins stay visible
+/// on the map at once — drop a pin, share it, it stays; add
+/// another and another. The big gift marker is the draft pin
+/// for the next quest; quest pins are smaller type-coloured
+/// markers under it.
 pub fn set_pin_ui(ui: &AppWindow, state: &SharedState) {
     match pin_fraction_for(state) {
         Some((fx, fy)) => {
@@ -613,6 +653,76 @@ pub fn set_pin_ui(ui: &AppWindow, state: &SharedState) {
         None => ui.set_pin_visible(false),
     }
     ui.set_has_pin(state.pin.is_some());
+    let pins: Vec<MapPin> = state
+        .room
+        .as_ref()
+        .map(|room| {
+            room.missions
+                .iter()
+                .filter_map(|m| {
+                    let (lat, lon) = (m.lat?, m.lon?);
+                    let (fx, fy) = map_fraction_from_latlon_centred_sized(
+                        state.centre_lat,
+                        state.centre_lon,
+                        state.zoom,
+                        state.map_visible_width_tiles as f64,
+                        state.map_visible_height_tiles as f64,
+                        lat,
+                        lon,
+                    )?;
+                    Some(MapPin {
+                        x: fx as f32,
+                        y: fy as f32,
+                        visible: (-0.15..=1.15).contains(&fx) && (-0.15..=1.15).contains(&fy),
+                        kind: m.quest_type.icon_index(),
+                        done: m.done,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ui.set_map_pins(ModelRc::new(VecModel::from(pins)));
+}
+
+/// What deleting a quest did to the room (v0.3.27 lifecycle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// Quest removed, pins remain: SAME room, same code/link.
+    Removed { remaining: usize },
+    /// The LAST pin was removed: the whole link is removed
+    /// from existence and everything resets — the next share
+    /// generates a brand-new room/link/code. This is the only
+    /// way a new link is ever generated.
+    Reset,
+    NotFound,
+}
+
+/// Delete a quest from the room in state, applying Yaro's
+/// lifecycle: the room/link identity persists while at least
+/// one pin exists; removing every single pin resets it.
+/// Pure state transition (file/UI handling is the caller's),
+/// unit-tested below.
+pub fn delete_quest_from_state(state: &mut SharedState, id: &str) -> DeleteOutcome {
+    let Some(room) = state.room.as_mut() else {
+        return DeleteOutcome::NotFound;
+    };
+    if !room.delete_mission(id) {
+        return DeleteOutcome::NotFound;
+    }
+    let remaining = room.missions.iter().filter(|m| m.has_pin()).count();
+    if remaining == 0 {
+        state.room = None;
+        state.pin = None;
+        state.pin_before_drop = None;
+        DeleteOutcome::Reset
+    } else {
+        // Draft pin follows the most recent remaining quest pin,
+        // so it never points at a deleted quest's spot.
+        if let Some(m) = room.missions.iter().rev().find(|m| m.has_pin()) {
+            state.pin = Some((m.lat.unwrap(), m.lon.unwrap()));
+        }
+        DeleteOutcome::Removed { remaining }
+    }
 }
 
 /// v0.3.12: restore a room's pin from its first pinned quest,
@@ -1429,11 +1539,11 @@ fn start_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         v
     };
     let speed = (vx * vx + vy * vy).sqrt();
-    if speed < 200.0 {
+    if speed < 160.0 {
         return;
     }
-    let clamp = 4000.0 / speed.max(1.0);
-    let (vx, vy) = if speed > 4000.0 { (vx * clamp, vy * clamp) } else { (vx, vy) };
+    let clamp = 6000.0 / speed.max(1.0);
+    let (vx, vy) = if speed > 6000.0 { (vx * clamp, vy * clamp) } else { (vx, vy) };
     {
         let mut st = state.lock().unwrap();
         let now = std::time::Instant::now();
@@ -1467,7 +1577,10 @@ fn step_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         let started = f.started;
         f.last = now;
         // Frame-rate independent decay: 0.94 per 16ms frame.
-        let decay = 0.94f32.powf(dt_ms / 16.0);
+        // v0.3.27 freer glide: 0.965/16ms decay (was 0.94) —
+        // the map travels further and settles later, photo-
+        // viewer style, instead of stopping short.
+        let decay = 0.965f32.powf(dt_ms / 16.0);
         f.vx *= decay;
         f.vy *= decay;
         f.ox += f.vx * dt;
@@ -1476,7 +1589,7 @@ fn step_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         // Done when the glide has decayed below 30 px/s. The
         // decay guarantees this within ~1.5s even for a clamped
         // 4000 px/s start (0.94^n < 30/4000 at n ~= 78 frames).
-        (speed < 30.0, started)
+        (speed < 20.0, started)
     };
     // Commit at the half-tile threshold so a long fling re-tiles
     // smoothly instead of jumping at the end.
@@ -1488,9 +1601,11 @@ fn step_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                 None => (0.0, 0.0),
             }
         };
-        // Half the current tile (80px at the 160px phone tile,
-        // 88px at the 176px cap) — was hardcoded 80.
-        let half_tile = state.lock().unwrap().tile_px / 2.0;
+        // v0.3.27: commit at 3/4 tile, not half — fewer centre
+        // commits (each rebuilds the tile model) during a fast
+        // glide, so movement stays free. Spare grid columns/rows
+        // cover the larger offset.
+        let half_tile = state.lock().unwrap().tile_px * 0.75;
         if ox.abs() > half_tile || oy.abs() > half_tile {
             commit_pan_offset(weak.clone(), state.clone());
         } else {
@@ -1547,24 +1662,81 @@ pub fn fling_velocity(samples: &[(std::time::Instant, f32, f32)]) -> Option<(f32
 }
 
 fn animate_zoom_to(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, new_zoom: u8) {
+    animate_zoom_to_from(weak, state, new_zoom, None);
+}
+
+/// Animated zoom (v0.3.6, reworked v0.3.27 for speed): Yaro —
+/// "the map still doesn't zoom in and zoom out really fast or
+/// move really fast and freely". The old path animated
+/// zoom-scale-a over 250ms ease-in-out in Slint, crossfaded B
+/// over another 250ms, then slept 350+350ms in the swap — a
+/// pinch step took the better part of a second to settle, and
+/// pinch only moved in whole steps. Now: the scale is driven
+/// from Rust over 160ms ease-out (fast start, gentle land),
+/// pinch scales the layer LIVE under the fingers and commits
+/// the nearest step on release from wherever the fingers left
+/// it (`from_scale`), and the crossfade/swap are 140/170ms.
+/// Layer A tiles belong to `zoom_anim_start`; the scale ends
+/// at 2^(new-base) so A matches B geographically at the swap.
+fn animate_zoom_to_from(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    new_zoom: u8,
+    from_scale: Option<f32>,
+) {
     let Some(ui) = weak.upgrade() else { return };
     cancel_fling(&ui, &state);
-    let scale = {
+    let from = from_scale.unwrap_or_else(|| ui.get_zoom_scale_a() * ui.get_pinch_scale());
+    let (scale_to, gen, needs_refresh) = {
         let mut st = state.lock().unwrap();
-        if new_zoom == st.zoom {
-            return;
+        if new_zoom == st.zoom && !st.zoom_animating {
+            // Pinch released back onto the same zoom: just glide
+            // the live scale back to 1, no tile work at all.
+            st.zoom_scale_gen += 1;
+            (1.0, st.zoom_scale_gen, false)
+        } else {
+            let base = if st.zoom_animating { st.zoom_anim_start } else { st.zoom };
+            if !st.zoom_animating {
+                st.zoom_anim_start = base;
+                st.zoom_animating = true;
+            }
+            st.zoom = new_zoom;
+            st.zoom_scale_gen += 1;
+            (zoom_transition_scale(base, new_zoom), st.zoom_scale_gen, true)
         }
-        if !st.zoom_animating {
-            st.zoom_anim_start = st.zoom;
-            st.zoom_animating = true;
-        }
-        st.zoom = new_zoom;
-        zoom_transition_scale(st.zoom_anim_start, new_zoom)
     };
-    ui.set_zoom_scale_a(scale);
-    ui.set_tiles_b_opacity(0.0);
-    set_pin_ui(&ui, &state.lock().unwrap());
-    refresh_tiles(weak, state);
+    ui.set_pinch_scale(1.0);
+    ui.set_zoom_scale_a(from);
+    if needs_refresh {
+        ui.set_tiles_b_opacity(0.0);
+        set_pin_ui(&ui, &state.lock().unwrap());
+        refresh_tiles(weak.clone(), state.clone());
+    }
+    step_zoom_scale(weak, state, gen, from, scale_to, std::time::Instant::now());
+}
+
+/// One step of the 160ms ease-out zoom scale. Generation-checked
+/// like the fling/centre chains: a newer zoom replaces it.
+fn step_zoom_scale(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    gen: u64,
+    from: f32,
+    to: f32,
+    started: std::time::Instant,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    if state.lock().unwrap().zoom_scale_gen != gen {
+        return;
+    }
+    let t = (started.elapsed().as_millis() as f32 / 160.0).min(1.0);
+    let e = 1.0 - (1.0 - t).powi(3);
+    ui.set_zoom_scale_a(from + (to - from) * e);
+    if t < 1.0 {
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            step_zoom_scale(weak, state, gen, from, to, started);
+        });
+    }
 }
 
 /// Start an animated recentre to (to_lat, to_lon) (v0.3.22).
@@ -1658,7 +1830,9 @@ fn reset_zoom_animation(ui: &AppWindow, state: &Arc<Mutex<SharedState>>) {
     if st.zoom_animating {
         st.zoom_animating = false;
         st.zoom_anim_start = st.zoom;
+        st.zoom_scale_gen += 1;
         ui.set_zoom_scale_a(1.0);
+        ui.set_pinch_scale(1.0);
         ui.set_tiles_b_opacity(0.0);
     }
 }
@@ -1684,7 +1858,7 @@ fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, gener
     let w2 = weak.clone();
     let s2 = state.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        std::thread::sleep(std::time::Duration::from_millis(170));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = w2.upgrade() else { return };
             {
@@ -1704,7 +1878,7 @@ fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, gener
             prefetch_tiles(w2.clone(), s2.clone());
             let w3 = w2.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(350));
+                std::thread::sleep(std::time::Duration::from_millis(170));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w3.upgrade() {
                         ui.set_tiles_b_opacity(0.0);
@@ -1841,8 +2015,9 @@ fn load_room_into_ui(
         let new = (st.centre_lat, st.centre_lon);
         st.centre_lat = old.0;
         st.centre_lon = old.1;
-        set_pin_ui(&ui, &st);
         st.room = Some(loaded.clone());
+        // v0.3.27: every pin in the room renders, not just one.
+        set_pin_ui(&ui, &st);
         // The press that opened the room releases onto the map;
         // swallow that one pin-drop (see suppress_pin_until).
         st.suppress_pin_until =
@@ -2089,6 +2264,7 @@ pub fn run_ui() {
                 ui.set_selected_preset(-1);
                 ui.set_avatar_initial("?".into());
                 set_sent_quests(&ui, &None);
+                set_pin_ui(&ui, &s.lock().unwrap());
                 // v0.3.25: no start screen — leaving a room
                 // lands back on the map, sheet collapsed, tiles
                 // refreshed for the reset centre.
@@ -2273,13 +2449,40 @@ pub fn run_ui() {
     {
         let w = weak.clone();
         let s = state.clone();
-        ui.on_map_pointer_down(move |fx, fy| {
+        ui.on_map_pointer_down(move |fx, fy, px, py| {
             eprintln!("[hit] map-touch down fx={fx:.3} fy={fy:.3}");
+            // v0.3.27: feed the gesture classifier — this press
+            // may become a pin ONLY if it stays a clean tap.
+            {
+                let mut st = s.lock().unwrap();
+                if st.gesture.down(px as f64, py as f64) {
+                    st.press_at = Some(std::time::Instant::now());
+                } else {
+                    st.press_at = None;
+                }
+            }
             // v0.3.23: a new press grabs the map — any fling in
             // flight stops at once, and the pan offset clears.
             if let Some(ui) = w.upgrade() {
                 cancel_fling(&ui, &s);
             }
+        });
+    }
+
+    // --- v0.3.27 gesture classifier feeds: moved tracks travel
+    // (dragging out and back is still a pan), cancel poisons.
+    {
+        let s = state.clone();
+        ui.on_map_gesture_moved(move |px, py| {
+            s.lock().unwrap().gesture.moved(px as f64, py as f64);
+        });
+    }
+    {
+        let s = state.clone();
+        ui.on_map_gesture_cancel(move || {
+            let mut st = s.lock().unwrap();
+            st.gesture.cancel();
+            st.press_at = None;
         });
     }
 
@@ -2408,7 +2611,13 @@ pub fn run_ui() {
                 // the hint.
                 ui.set_share_just_succeeded(false);
                 ui.set_toast("Pin dropped.".into());
+                let gen = {
+                    let mut st = s.lock().unwrap();
+                    st.pin_label_gen += 1;
+                    st.pin_label_gen
+                };
                 let w2 = w.clone();
+                let s2 = s.clone();
                 std::thread::spawn(move || {
                     let label = reverse_geocode_cached(lat, lon);
                     // Bug sweep: if reverse-geocoding fails, the
@@ -2416,6 +2625,9 @@ pub fn run_ui() {
                     // to coordinates instead of staying blank.
                     let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
                     let _ = slint::invoke_from_event_loop(move || {
+                        if s2.lock().unwrap().pin_label_gen != gen {
+                            return;
+                        }
                         if let Some(ui) = w2.upgrade() {
                             ui.set_location_label(label.into());
                         }
@@ -2432,7 +2644,7 @@ pub fn run_ui() {
     {
         let w = weak.clone();
         let s = state.clone();
-        ui.on_drop_pin_at(move |fx, fy| {
+        ui.on_drop_pin_at(move |fx, fy, px, py| {
             // v0.3.15 [hit] log: the tap's fractions as Slint
             // delivered them, BEFORE any double-tap / pin math.
             // Together with the backend [touch] log and the
@@ -2442,6 +2654,25 @@ pub fn run_ui() {
             // search logs [focus] instead; one that logs
             // neither never reached Slint dispatch at all.
             eprintln!("[hit] drop-pin-at fx={fx:.3} fy={fy:.3}");
+            // v0.3.27 HEADLINE GATE: a pin drops ONLY on a clean
+            // tap. The classifier has seen the press, every move,
+            // and any pinch/second finger; the release position
+            // and duration are judged here. Pan, pinch, zoom,
+            // long-press, and release-without-press (Leave room
+            // release-through) all stop here — no pin moves.
+            {
+                let mut st = s.lock().unwrap();
+                let duration_ms = st
+                    .press_at
+                    .take()
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(u128::MAX);
+                let outcome = st.gesture.up(px as f64, py as f64, duration_ms);
+                if outcome != GestureOutcome::CleanTap {
+                    eprintln!("[hit] drop-pin-at rejected: {outcome:?}");
+                    return;
+                }
+            }
             // v0.3.25 small tweak: a room load (OPEN ROOM fires
             // on press) suppresses the pin-drop its finger
             // release would otherwise land on the creator map.
@@ -2477,13 +2708,45 @@ pub fn run_ui() {
                     }
                 };
                 if double_tap {
-                    s.lock().unwrap().last_pin_drop = None;
-                    let target = next_zoom(s.lock().unwrap().zoom, 1);
+                    // v0.3.27: zooming must NEVER move a pin. The
+                    // first tap already dropped it; put it back
+                    // exactly where it was (or remove it if there
+                    // was none), then zoom toward the tap point
+                    // like a photo viewer.
+                    let (target, label) = {
+                        let mut st = s.lock().unwrap();
+                        st.last_pin_drop = None;
+                        if let Some(prev) = st.pin_before_drop.take() {
+                            st.pin = prev;
+                        }
+                        st.pin_label_gen += 1;
+                        let label = st.pin_label_before_drop.clone();
+                        // Focal zoom: shift the centre halfway
+                        // toward the tap so the tapped spot stays
+                        // under the finger at the new zoom.
+                        let (lat, lon) = latlon_from_map_fraction_centred_sized(
+                            st.centre_lat,
+                            st.centre_lon,
+                            st.zoom,
+                            st.map_visible_width_tiles as f64,
+                            st.map_visible_height_tiles as f64,
+                            0.5 + (fx as f64 - 0.5) / 2.0,
+                            0.5 + (fy as f64 - 0.5) / 2.0,
+                        );
+                        st.centre_lat = lat;
+                        st.centre_lon = lon;
+                        (next_zoom(st.zoom, 1), label)
+                    };
+                    ui.set_location_label(label.into());
+                    set_pin_ui(&ui, &s.lock().unwrap());
                     animate_zoom_to(w.clone(), s.clone(), target);
                     return;
                 }
                 let (lat, lon) = {
                     let mut st = s.lock().unwrap();
+                    // Snapshot for double-tap restore (above).
+                    st.pin_before_drop = Some(st.pin);
+                    st.pin_label_before_drop = ui.get_location_label().to_string();
                     st.last_pin_drop =
                         Some((std::time::Instant::now(), fx as f64, fy as f64));
                     // v0.3.15: CENTRED math for the centred grid
@@ -2517,11 +2780,20 @@ pub fn run_ui() {
                 // the hint.
                 ui.set_share_just_succeeded(false);
                 ui.set_toast("Pin dropped.".into());
+                let gen = {
+                    let mut st = s.lock().unwrap();
+                    st.pin_label_gen += 1;
+                    st.pin_label_gen
+                };
                 let w2 = w.clone();
+                let s2 = s.clone();
                 std::thread::spawn(move || {
                     let label = reverse_geocode_cached(lat, lon);
                     let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
                     let _ = slint::invoke_from_event_loop(move || {
+                        if s2.lock().unwrap().pin_label_gen != gen {
+                            return;
+                        }
                         if let Some(ui) = w2.upgrade() {
                             ui.set_location_label(label.into());
                         }
@@ -2646,51 +2918,66 @@ pub fn run_ui() {
             animate_zoom_to(w.clone(), s.clone(), target);
         });
     }
-    // --- pinch zoom (v0.3.4) ---
+    // --- pinch zoom (v0.3.4, live in v0.3.27) ---
     // The Slint ScaleRotateGestureHandler reports the gesture's
-    // cumulative scale (1.0 at start); Rust maps it to whole
-    // zoom steps via map::pinch_target_zoom and re-fetches only
-    // when the step actually changes, so a long pinch is a few
-    // tile refreshes, not one per event. Slint 1.19's handler
-    // supports touchscreens on all platforms, and the Android
-    // backend forwards per-pointer MotionEvents, so two-finger
-    // touch reaches the core's pinch recogniser. If a device
-    // never delivers a pinch, double-tap to zoom in is the
-    // fallback (v0.3.8: the top bar's + / - buttons are gone,
-    // so pinch + double-tap are the only zoom paths) — see
-    // README v0.3.4 / v0.3.8.
+    // cumulative scale (1.0 at start). v0.3.27: the tile layer
+    // scales LIVE under the fingers (pinch-scale, no animate,
+    // no tile work per event) and the nearest whole zoom step
+    // commits on release, animating from wherever the fingers
+    // left it. The old whole-step-per-threshold mapping with a
+    // 250ms ease-in-out per step is what felt slow and unfree.
+    // Pinch also poisons the tap classifier: zooming can never
+    // drop a pin, including the release after the pinch.
     {
+        let w = weak.clone();
         let s = state.clone();
         ui.on_pinch_started(move || {
-            let mut st = s.lock().unwrap();
-            st.pinch_start_zoom = Some(st.zoom);
-            st.pinch_last_zoom = st.zoom;
+            {
+                let mut st = s.lock().unwrap();
+                st.pinch_start_zoom = Some(st.zoom);
+                st.pinch_last_zoom = st.zoom;
+                st.pinch_live_scale = 1.0;
+                st.gesture.pinch_started();
+                st.press_at = None;
+            }
+            if let Some(ui) = w.upgrade() {
+                cancel_fling(&ui, &s);
+            }
         });
     }
     {
         let w = weak.clone();
         let s = state.clone();
         ui.on_pinch_updated(move |scale| {
-            let target = {
+            let clamped = {
                 let mut st = s.lock().unwrap();
                 let start = st.pinch_start_zoom.unwrap_or(st.zoom);
-                let target = pinch_target_zoom(start, scale);
-                if target == st.pinch_last_zoom {
-                    return;
-                }
-                st.pinch_last_zoom = target;
-                target
+                // Clamp so the effective zoom stays in the served
+                // range, with a little visual over/undershoot.
+                let lo = 2f32.powi(3 - start as i32).max(0.2);
+                let hi = 2f32.powi(19 - start as i32).min(5.0);
+                let clamped = scale.clamp(lo, hi);
+                st.pinch_live_scale = clamped;
+                clamped
             };
-            // v0.3.6: a pinch step animates exactly like a +/-
-            // tap (animate_zoom_to owns the zoom change and the
-            // layer-B refresh), so the map never jumps mid-pinch.
-            animate_zoom_to(w.clone(), s.clone(), target);
+            if let Some(ui) = w.upgrade() {
+                ui.set_pinch_scale(clamped);
+            }
         });
     }
     {
+        let w = weak.clone();
         let s = state.clone();
         ui.on_pinch_ended(move || {
-            s.lock().unwrap().pinch_start_zoom = None;
+            let (target, live) = {
+                let mut st = s.lock().unwrap();
+                let start = st.pinch_start_zoom.take().unwrap_or(st.zoom);
+                let live = st.pinch_live_scale;
+                st.pinch_live_scale = 1.0;
+                st.gesture.pinch_ended();
+                (pinch_target_zoom(start, live), live)
+            };
+            animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
         });
     }
     // --- retry tiles after a load failure (v0.3.3) ---
@@ -2811,6 +3098,9 @@ pub fn run_ui() {
                         ui.set_share_just_succeeded(true);
                         set_sent_quests(&ui, &Some(room.clone()));
                         s.lock().unwrap().room = Some(room);
+                        // v0.3.27: the shared pin stays on the map
+                        // with every earlier pin.
+                        set_pin_ui(&ui, &s.lock().unwrap());
                         ui.set_toast(share_toast_for(&sender, &partner, &title, pin).into());
                     }
                     Err(e) => {
@@ -2830,28 +3120,55 @@ pub fn run_ui() {
         let s = state.clone();
         ui.on_delete_quest(move |id| {
             if let Some(ui) = w.upgrade() {
-                let mut st = s.lock().unwrap();
-                if let Some(mut loaded) = st.room.clone() {
-                    // v0.2.2: delete goes through Room::delete_mission
-                    // (unit-tested in models.rs), not inline retain.
-                    if loaded.delete_mission(id.as_str()) {
-                        let dir = default_data_dir();
-                        let _ = save_room(&dir, &loaded);
-                        set_sent_quests(&ui, &Some(loaded.clone()));
-                        // v0.3.25 small tweak: if no remaining
-                        // quest carries the pin, the pin goes too
-                        // (it used to survive quest deletion).
-                        if st.pin.is_some()
-                            && !loaded.missions.iter().any(|m| {
-                                m.lat.is_some() && m.lon.is_some()
-                            })
-                        {
-                            st.pin = None;
-                            set_pin_ui(&ui, &st);
-                            ui.set_location_label("".into());
+                let (outcome, room_code) = {
+                    let mut st = s.lock().unwrap();
+                    let code = st.room.as_ref().map(|r| r.code.clone());
+                    (delete_quest_from_state(&mut st, id.as_str()), code)
+                };
+                match outcome {
+                    DeleteOutcome::NotFound => {}
+                    DeleteOutcome::Removed { .. } => {
+                        // Same room, same code/link — updated
+                        // payload with the remaining pins.
+                        let loaded = s.lock().unwrap().room.clone();
+                        if let Some(loaded) = loaded {
+                            let dir = default_data_dir();
+                            let _ = save_room(&dir, &loaded);
+                            let link = encode_share_link(&loaded);
+                            ui.set_share_link(link.clone().into());
+                            ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
+                            ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
+                            ui.set_share_code(loaded.code.clone().into());
+                            set_sent_quests(&ui, &Some(loaded.clone()));
+                            if let Some(m) = loaded.missions.iter().rev().find(|m| m.has_pin()) {
+                                ui.set_location_label(
+                                    m.location_label.clone().unwrap_or_default().into(),
+                                );
+                            }
                         }
-                        st.room = Some(loaded);
+                        set_pin_ui(&ui, &s.lock().unwrap());
                         ui.set_toast("Quest deleted.".into());
+                    }
+                    DeleteOutcome::Reset => {
+                        // Every pin removed: the whole link is
+                        // removed from existence, everything
+                        // resets. The saved room file goes too,
+                        // so the old code no longer rejoins. The
+                        // next share generates a new link/code.
+                        if let Some(code) = room_code {
+                            let dir = default_data_dir();
+                            let _ = delete_room(&dir, &code);
+                        }
+                        ui.set_share_link("".into());
+                        ui.set_share_code("".into());
+                        ui.set_room_banner("".into());
+                        ui.set_location_label("".into());
+                        ui.set_quest_title("".into());
+                        ui.set_quest_details("".into());
+                        ui.set_share_just_succeeded(false);
+                        set_sent_quests(&ui, &None);
+                        set_pin_ui(&ui, &s.lock().unwrap());
+                        ui.set_toast("All pins removed. Link reset.".into());
                     }
                 }
             }
@@ -2890,6 +3207,7 @@ pub fn run_ui() {
                     let _ = save_room(&dir, &loaded);
                     set_sent_quests(&ui, &Some(loaded.clone()));
                     st.room = Some(loaded);
+                    set_pin_ui(&ui, &st);
                     ui.set_toast(toast.into());
                 }
             }
@@ -3104,6 +3422,49 @@ mod tests {
             None,
         ));
         room
+    }
+
+    #[test]
+    fn multi_pin_room_lifecycle_reset_only_when_every_pin_removed() {
+        // v0.3.27 Yaro's model: pins are retained, add another
+        // and another, the link stays the SAME room while pins
+        // exist, and a new link is generated ONLY when the
+        // creator removes every single pin.
+        let share = |existing: Option<Room>, title: &str, lat: f64, lon: f64| {
+            build_shared_room(
+                "Lucia", "Jay", title, "details", QuestType::Gifts, Reward::Two,
+                Some("Miami Beach".into()), Some((lat, lon)), "", existing,
+            )
+            .expect("share builds")
+        };
+        // Add 3 pins one at a time: all retained, one identity.
+        let room = share(None, "Flowers", 25.79, -80.13);
+        let code = room.code.clone();
+        let room = share(Some(room), "Coffee", 25.80, -80.12);
+        let room = share(Some(room), "Dinner", 25.81, -80.11);
+        assert_eq!(room.code, code, "same room while pins are added");
+        assert_eq!(room.missions.len(), 3);
+        // The shared payload carries ALL pins.
+        let decoded = decode_share_link(&encode_share_link(&room)).expect("link decodes");
+        assert_eq!(decoded.code, code);
+        assert_eq!(decoded.missions.len(), 3);
+        assert!(decoded.missions.iter().all(|m| m.has_pin()));
+        // Remove 2: still the same room/link identity.
+        let mut state = SharedState::default();
+        state.room = Some(room);
+        let ids: Vec<String> = state.room.as_ref().unwrap().missions.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(delete_quest_from_state(&mut state, &ids[0]), DeleteOutcome::Removed { remaining: 2 });
+        assert_eq!(state.room.as_ref().unwrap().code, code);
+        assert_eq!(delete_quest_from_state(&mut state, &ids[1]), DeleteOutcome::Removed { remaining: 1 });
+        assert_eq!(state.room.as_ref().unwrap().code, code);
+        // Remove the last pin: full reset, room gone.
+        assert_eq!(delete_quest_from_state(&mut state, &ids[2]), DeleteOutcome::Reset);
+        assert!(state.room.is_none());
+        assert!(state.pin.is_none());
+        // The NEXT share is a brand-new room/link.
+        let fresh = share(state.room.clone(), "Walk", 25.82, -80.10);
+        assert_ne!(fresh.code, code, "new link only after every pin removed");
+        assert_eq!(fresh.missions.len(), 1);
     }
 
     #[test]

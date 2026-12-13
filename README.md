@@ -51,6 +51,15 @@ original code, CSS, images, or assets were fetched or copied.
   reverse-geocodes to a place label (e.g. "1491 Lincoln Terrace").
   Default view is the Miami Beach / Venetian Islands area.
   Attribution: © OpenStreetMap contributors.
+- **Persistent multi-pin room** (v0.3.27) — every quest pin
+  stays on the map, all visible at once; add another pin and
+  another. The room/link identity persists while at least one
+  pin exists; a new link is generated only when the creator
+  removes every single pin, then everything resets. A pin
+  drops only on a clean tap — pan, pinch, zoom, and fling never
+  drop or move one. Inside a share link, a schematic mini-map
+  shows all the pins with their descriptions (no tile servers,
+  zero external requests).
 - **Place search** — an Apple Maps-style search bar floats over
   the top of the map (v0.3.8 — the old in-sheet search field is
   gone, so there is exactly one search field). In v0.3.22 the top
@@ -162,6 +171,156 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 Package id: `com.raggedybluebox.gtamissions`
 App name: `Quest Drop` · Version: `0.3.26`
 Min SDK 26 · Target SDK 35
+
+## v0.3.27 — pin only on a clean tap, live pinch, persistent multi-pin room, Vice City grade, hosted mini-map (Dec 12, 2026)
+
+Yaro installed 0.3.26 on his real phone and reported: the map
+still does not zoom or move really fast and freely, the GTA 6
+style is close but not really there, dropping a pin responds to
+literally every touch including zooming, and the share link
+opens but has no pin on it. His room model, in his words:
+whenever you leave a pin and share it, it keeps staying on the
+map; you can add another pin and another pin; inside the link
+people see a little map with all the pins and the descriptions
+for every pin; a new link is only generated when the original
+person removes every single pin — only then the whole link is
+removed, all the pins are removed, and everything resets.
+
+### Pin drops ONLY on a clean tap (headline)
+
+Root causes in the old map TouchArea: no press-active guard (a
+release with no press on the map still dropped a pin — the
+Leave room release-through stray pin from the 0.3.26 test), no
+duration limit, no release-displacement check (a coalesced
+flick could drop a pin at its endpoint), a second finger down
+reset the drag flag instead of poisoning the gesture, and the
+pinch handler was never consulted.
+
+Now a pure, unit-tested classifier (`map::MapGesture`) decides:
+single finger, press seen on the map, travel at most 10px
+(tightened from 16px), duration at most 500ms, no second
+finger, no pinch. Pan, pinch, zoom, fling, long-press, and
+sheet/header release-through all end Ignored/Pan and can never
+drop or move a pin. The Slint side mirrors the same thresholds
+for pan routing; Rust re-checks before any pin drops, so
+neither layer alone can drop one. Double-tap zoom restores the
+pin (and its label) to exactly where it was before the first
+tap, then zooms toward the tap point — zooming never moves a
+pin. A generation guard stops the first tap's late
+reverse-geocode label overwriting the restored one.
+
+### Faster, freer map
+
+- **Live pinch**: the tile layer scales continuously under the
+  fingers (no tile work per event, no animation lag) and the
+  nearest whole zoom step commits on release, animating from
+  wherever the fingers left it. The old whole-step-per-threshold
+  pinch with a 250ms ease-in-out per step is gone.
+- **Snappier zoom**: scale animation 250ms ease-in-out ->
+  160ms ease-out driven from Rust; layer crossfade 250 -> 140ms;
+  swap sleeps 350+350 -> 170+170ms. A pinch released back onto
+  the same zoom just glides back with zero tile work.
+- **Freer pan/fling**: centre commits at 3/4 tile instead of
+  half (fewer tile-model rebuilds mid-drag), fling decay
+  0.94 -> 0.965 per 16ms, start threshold 200 -> 160 px/s,
+  clamp 4000 -> 6000 px/s, stop below 20 px/s. Centre
+  recentre animation 300 -> 220ms.
+- Kept: no loading UI ever, cached tiles stay visible, smart
+  cache, 1:1 finger tracking, supersampled sharp tiles.
+
+Measured on desktop: zoom step settles in ~160ms of scale
+animation (was 250ms + 250ms crossfade + 700ms of swap sleeps);
+pinch is continuous by construction. Pinch FEEL still needs
+Yaro's real phone — desktop has no multi-touch.
+
+### Vice City style, closer
+
+New tile grade (`tiles::grade_pixel`, original clean-room code):
+saturation 1.22x -> 1.45x; OSM's pale-blue water remapped
+toward saturated turquoise (46,196,214); park green shifted
+teal; split tone — purple shadows, pink highlight lift scaled
+by luminance so dark labels stay dark and the old seam fix
+holds; contrast 1.22x. Ocean tile pixel (170,211,223) now
+grades to about (125,227,249). Honest limit: grading recolours
+OpenStreetMap cartography — it cannot redraw label fonts, road
+geometry, or building shapes, so it reads as a vibrant Vice
+City-styled OSM map, not a game render. No Rockstar/GTA logos,
+artwork, fonts, or assets; disclaimer stays.
+
+### Persistent multi-pin room
+
+Every quest pin stays on the map, all visible at once as
+type-coloured markers with type icons (done pins dimmed); the
+big gift marker is the draft pin for the next quest. Sharing
+again shares the SAME room with all current pins — same code,
+same link identity, payload updated. Removing pins keeps the
+same identity while at least one pin remains; removing the
+LAST pin deletes the saved room, clears the link/code/pins/
+sent quests, and the next share generates a brand-new
+room/link/code. Names stay filled (they are identity, not
+pins). Old links and codes still decode; payload format
+unchanged (v1, missions already carried every pin).
+
+Honest limit: without a server, an already-sent link copy is a
+snapshot — new pins appear in the room and in newly shared
+links, but an old copy someone already has cannot update
+itself. Live-updating links are in preparation as the next
+step (see "Live links — the plan" below); no live sync exists
+yet in 0.3.27.
+
+### Hosted page mini-map
+
+Inside the link there is now a little map with ALL the pins
+(numbered, type-coloured, positioned by their real coordinates
+with a Web-Mercator projection) plus every pin's description
+numbered to match. The mini-map is a schematic drawn from the
+pins' own coordinates in Vice City pink/purple — NO external
+tile servers, because tile requests would leak the area.
+Privacy unchanged and absolute: payload only in the fragment,
+zero external requests, no analytics/tracking, noindex/
+nofollow, textContent only, open-in-app button still targets
+`questdrop://r#<payload>`.
+
+### Verification (0.3.27)
+
+- `cargo test --lib`: 110 passed, 0 failed, 1 ignored (was
+  104). New: 4 gesture-classifier tests (clean tap drops; pan/
+  out-and-back/coalesced flick never drop; pinch + second
+  finger never drop, fresh tap after pinch works;
+  release-without-press/long-press/cancel never drop), the
+  multi-pin lifecycle test (add 3 pins -> all retained + shared
+  payload contains all 3 + same code; remove 2 -> same
+  identity; remove last -> reset; next share is a new room),
+  and the Vice City grade test (turquoise water, park stays
+  green, grey keeps pink tint). All prior seam/dark-road/
+  pale-grey grade tests still pass.
+- Desktop visual check 480x900 (`desktop-0.3.27-*.png`):
+  launch with a 3-pin room link — all three quest pins visible
+  at once (teal Gifts, orange Food dimmed/done, pink Dates);
+  clean click drops exactly one pin at the tap spot; drag pan
+  moves the map with the pin staying on its spot and NO pin at
+  the drag endpoint; double-click zooms (15 -> 16, then
+  16 -> 17) with the pin and label restored, no pin at the
+  double-click spot; menu shows v0.3.27 + credit + disclaimer;
+  rejoin fields empty; sharing a 4th quest appends to the same
+  room (same code, 4 missions retained, whole wrapped link
+  visible end to end). Tiles on desktop are partly blank
+  (sandbox blocks tile fetches); cached tiles show the new
+  turquoise water and neon-pink roads.
+- Hosted page tested locally with a 3-pin payload (node DOM
+  shim): 3 pins positioned correctly (east pin right, south
+  pin lower), 3 numbered description cards, button targets
+  `questdrop://r#<payload>`, zero external references.
+- APK: `QuestDrop-0.3.27-debug.apk`, versionName 0.3.27,
+  versionCode 35, 38,807,159 bytes, sha256
+  `2a6c53e4ed69ca93cffced06b927babb2c7bd5cd49a51bb83e63b4a40fe72ed6`,
+  apksigner v2+v3 pass, `ANativeActivity_onCreate` present in
+  both ABIs, no html/css/js/WebView/Dioxus assets. Debug-signed
+  with the throwaway key — do not publish with that key.
+- Not verified in this build: pinch feel and map speed/style
+  on a real phone (Yaro's phone is the arbiter), hosted page
+  rendering in a real browser (verified locally + live HTML
+  checks; final hop is his phone).
 
 ## Live links — the plan (in preparation, Dec 12, 2026)
 

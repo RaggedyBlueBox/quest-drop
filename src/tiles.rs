@@ -418,31 +418,71 @@ pub fn grade_tile(img: &DynamicImage) -> GradedTile {
     let rgb = img.to_rgb8();
     let (width, height) = rgb.dimensions();
     let mut pixels = Vec::with_capacity((width * height * 3) as usize);
-    // Light pink anchor (#ffe4ee): the map's warm pink tint.
-    const ANCHOR: [f32; 3] = [255.0, 228.0, 238.0];
-    // Chroma boost (1.22x), pink lift (5%), contrast (1.25x
-    // around mid-grey): vivid and contrasty, not pale.
-    const SATURATION_BOOST: f32 = 1.22;
-    const PINK_LIFT: f32 = 0.05;
-    const CONTRAST: f32 = 1.25;
     for px in rgb.pixels() {
-        let [r, g, b] = [px[0] as f32, px[1] as f32, px[2] as f32];
-        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        let mut out = [0f32; 3];
-        for i in 0..3 {
-            let v = [r, g, b][i];
-            // Boost the colour away from luminance, mix a
-            // little toward the pink anchor, then stretch
-            // contrast around mid-grey so darks stay dark and
-            // lights stay light. Clamping keeps saturated
-            // colours vivid instead of blowing out.
-            let boosted = lum + (v - lum) * SATURATION_BOOST;
-            let lifted = boosted * (1.0 - PINK_LIFT) + ANCHOR[i] * PINK_LIFT;
-            out[i] = (128.0 + (lifted - 128.0) * CONTRAST).clamp(0.0, 255.0);
-        }
-        pixels.extend_from_slice(&[out[0] as u8, out[1] as u8, out[2] as u8]);
+        pixels.extend_from_slice(&grade_pixel(px[0], px[1], px[2]));
     }
     GradedTile { width, height, pixels }
+}
+
+/// One pixel of the Vice City grade (v0.3.27). Yaro: the map
+/// "still doesn't have the GTA 6 style exactly — close but not
+/// really". The v0.3.5 grade (1.22x saturation, 5% pink lift,
+/// 1.25x contrast) read as plain OSM with a pink wash. This
+/// pass is a stylized game-map grade, original code only (no
+/// Rockstar/GTA art, logos, or fonts — clean-room):
+/// - saturation 1.22x -> 1.45x, so colours go neon-vivid;
+/// - water (blue-dominant pixels, OSM ocean is a flat
+///   170/211/223) is remapped toward saturated turquoise,
+///   the Vice City sea, instead of pale grey-blue;
+/// - green-dominant park pixels shift teal;
+/// - split tone: purple shadows, pink highlights (the pink
+///   lift now scales with luminance, so dark labels stay dark
+///   and the grey-seam fix from v0.3.4/v0.3.5 still holds);
+/// - contrast 1.22x keeps roads/labels crisp under the colour.
+/// Deterministic per pixel, as always: no column can grade
+/// differently from another. Honest limit: grading recolours
+/// OSM's cartography, it cannot redraw it — label fonts and
+/// road geometry stay OSM's.
+pub fn grade_pixel(r: u8, g: u8, b: u8) -> [u8; 3] {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    // Neon saturation around luminance.
+    let mut out = [
+        lum + (r - lum) * 1.45,
+        lum + (g - lum) * 1.45,
+        lum + (b - lum) * 1.45,
+    ];
+    // Water -> turquoise. Blueness: blue clearly above red and
+    // at least level with green (OSM water, rivers, pools).
+    let blueness = ((b - r) / 60.0).clamp(0.0, 1.0) * ((b - g + 30.0) / 60.0).clamp(0.0, 1.0);
+    if blueness > 0.0 {
+        let target = [46.0, 196.0, 214.0];
+        let k = 0.55 * blueness;
+        for i in 0..3 {
+            out[i] = out[i] * (1.0 - k) + target[i] * k;
+        }
+    }
+    // Parks -> teal-green.
+    if g > r && g > b {
+        out[2] += (g - b) * 0.18;
+    }
+    // Split tone: purple shadows, pink highlights. The pink
+    // anchor lift scales with luminance so dark pixels are
+    // barely lifted (labels stay dark — the seam fix).
+    let shadow = (1.0 - lum / 255.0).clamp(0.0, 1.0);
+    out[0] += 12.0 * shadow * shadow;
+    out[2] += 8.0 * shadow * shadow;
+    const ANCHOR: [f32; 3] = [255.0, 214.0, 236.0];
+    let lift = 0.06 * (lum / 255.0).clamp(0.0, 1.0);
+    for i in 0..3 {
+        out[i] = out[i] * (1.0 - lift) + ANCHOR[i] * lift;
+    }
+    // Contrast around mid-grey, clamp.
+    [
+        (128.0 + (out[0] - 128.0) * 1.22).clamp(0.0, 255.0) as u8,
+        (128.0 + (out[1] - 128.0) * 1.22).clamp(0.0, 255.0) as u8,
+        (128.0 + (out[2] - 128.0) * 1.22).clamp(0.0, 255.0) as u8,
+    ]
 }
 
 /// The 3x3 tile grid around a centre point, in reading order.
@@ -777,6 +817,23 @@ mod tests {
             grade_tile(&DynamicImage::ImageRgb8(img))
         };
         assert_eq!(mk(200).pixels, mk(200).pixels, "same input must grade the same in any column");
+    }
+
+    #[test]
+    fn vice_city_grade_turquoise_water_and_neon_colour() {
+        // v0.3.27: OSM ocean (170,211,223) must come out
+        // saturated turquoise, not pale grey-blue: green and
+        // blue both high, red clearly dropped.
+        let ocean = grade_pixel(170, 211, 223);
+        assert!(ocean[1] > 200 && ocean[2] > 220, "water must be turquoise, got {ocean:?}");
+        assert!(ocean[0] < 150, "water red must drop, got {ocean:?}");
+        // Park green stays green-dominant and vivid.
+        let park = grade_pixel(205, 235, 176);
+        assert!(park[1] > park[0] && park[1] > park[2], "park must stay green, got {park:?}");
+        // Mid-grey keeps the pink tint (red largest) — the
+        // split tone must not flip it purple-grey.
+        let grey = grade_pixel(128, 128, 128);
+        assert!(grey[0] > grey[1] && grey[0] > grey[2], "grey must tint pink, got {grey:?}");
     }
 
     #[test]

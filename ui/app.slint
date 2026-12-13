@@ -72,6 +72,17 @@ struct MapTile {
     y: length,
 }
 
+// v0.3.27 persistent multi-pin room: one retained quest pin on
+// the map. x/y are fractions of the map rectangle (like pin-x),
+// kind is the quest type index (colour + icon), done dims it.
+struct MapPin {
+    x: float,
+    y: float,
+    visible: bool,
+    kind: int,
+    done: bool,
+}
+
 // A heart drawn as a Slint path — no unicode, no emoji, so it
 // renders on every device. Viewbox 18x18, scaled to heart-size.
 component HeartIcon inherits Rectangle {
@@ -887,7 +898,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.26";
+    in property <string> app-version: "0.3.27";
 
     // v0.3.21: the top search pill sits BELOW the Android
     // system-bars inset, not at a hardcoded y32. Ramus 0.3.20
@@ -949,6 +960,8 @@ export component AppWindow inherits Window {
     in-out property <float> pin-x: 0.5;
     in-out property <float> pin-y: 0.5;
     in-out property <bool> pin-visible: false;
+    // v0.3.27: every retained quest pin, all visible at once.
+    in-out property <[MapPin]> map-pins: [];
     // v0.2.2 live search suggestions (Nominatim results, in the
     // same order Rust stores them, so picking by index is exact).
     in-out property <[string]> search-suggestions: [];
@@ -1018,10 +1031,15 @@ export component AppWindow inherits Window {
     // crossfades in. Both animate ~250ms, so the zoom is a smooth
     // transition, never a hard swap (the 0.3.5 zoom was a discrete
     // jump, which read as "a navigator from early 2000x").
+    // v0.3.27: zoom-scale-a is driven from Rust (160ms ease-out
+    // timer) — NO animate here, or live pinch scaling would lag
+    // the fingers through the animation. pinch-scale is the
+    // live pinch factor, applied instantly, committed to the
+    // nearest zoom step on release.
     in-out property <float> zoom-scale-a: 1.0;
-    animate zoom-scale-a { duration: 250ms; easing: ease-in-out; }
+    in-out property <float> pinch-scale: 1.0;
     in-out property <float> tiles-b-opacity: 0.0;
-    animate tiles-b-opacity { duration: 250ms; easing: ease-in-out; }
+    animate tiles-b-opacity { duration: 140ms; easing: ease-out; }
     // v0.3.23: the "Loading map..." overlay is GONE — removed
     // entirely, not just gated. Yaro, on his real phone: "make
     // it not show at all. No loading map, nothing. We're not
@@ -1078,6 +1096,19 @@ export component AppWindow inherits Window {
     in-out property <length> map-drag-x: 0px;
     in-out property <length> map-drag-y: 0px;
     in-out property <bool> map-dragging: false;
+    // v0.3.27 pin-drop fix (mirrors map::MapGesture in Rust,
+    // same thresholds): a pin drops ONLY on a clean tap —
+    // press seen on the map, travel <= 10px, no pinch, no
+    // second finger. map-press-active is what stops sheet/
+    // header release-through (Leave room stray pin): a release
+    // with no press on the map is ignored. map-gesture-invalid
+    // poisons the gesture on pinch/second-finger until the
+    // next fresh press.
+    in-out property <bool> map-press-active: false;
+    in-out property <length> map-press-x: 0px;
+    in-out property <length> map-press-y: 0px;
+    in-out property <bool> map-gesture-invalid: false;
+    in-out property <bool> pinch-active: false;
 
     // --- sheet drag state (v0.3.22): Yaro, on his real phone:
     // "the pop-up thingy at the bottom you can't drag it up or
@@ -1282,7 +1313,8 @@ export component AppWindow inherits Window {
     callback search-focus-changed(bool);
     callback pick-suggestion(int);
     callback drop-pin();
-    callback drop-pin-at(float, float);
+    // v0.3.27: fractions + release px (gesture classifier).
+    callback drop-pin-at(float, float, float, float);
     // v0.3.15 [hit] log: fires on every map-touch pointer-down,
     // with the tap as a fraction of the map rectangle. It is the
     // third leg of the top-edge proof (with the backend [touch]
@@ -1291,7 +1323,9 @@ export component AppWindow inherits Window {
     // logs [focus]; one that logs neither never reached Slint
     // dispatch at all. It changes nothing about hit-testing —
     // it only reports, inside the existing pointer-event handler.
-    callback map-pointer-down(float, float);
+    callback map-pointer-down(float, float, float, float);
+    callback map-gesture-moved(float, float);
+    callback map-gesture-cancel();
     // v0.3.12: BACK is one decision, made here, not in two
     // places. The creator FocusScope's capture-key-pressed calls
     // this when something has focus; the native Android fallback
@@ -1645,10 +1679,10 @@ export component AppWindow inherits Window {
                 // background or a scaled-up parent tile.
                 for tile in root.map-tiles-a: Image {
                     source: tile.image;
-                    x: (tile.x - parent.width / 2) * root.zoom-scale-a + parent.width / 2 + root.map-pan-offset-x;
-                    y: (tile.y - parent.height / 2) * root.zoom-scale-a + parent.height / 2 + root.map-pan-offset-y;
-                    width: root.map-tile-px * root.zoom-scale-a;
-                    height: root.map-tile-px * root.zoom-scale-a;
+                    x: (tile.x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 + root.map-pan-offset-x;
+                    y: (tile.y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 + root.map-pan-offset-y;
+                    width: root.map-tile-px * root.zoom-scale-a * root.pinch-scale;
+                    height: root.map-tile-px * root.zoom-scale-a * root.pinch-scale;
                     image-fit: fill;
                 }
                 for tile in root.map-tiles-b: Image {
@@ -1705,6 +1739,41 @@ export component AppWindow inherits Window {
                             clicked => { root.retry-tiles(); }
                         }
                     }
+                    // v0.3.27 retained quest pins: EVERY pin in
+                    // the room stays on the map at once, each a
+                    // type-coloured marker with its type icon.
+                    // They scale/pan with the map exactly like
+                    // the draft pin below.
+                    for qpin in root.map-pins: Rectangle {
+                        visible: qpin.visible;
+                        x: (parent.width * qpin.x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 - 17px + root.map-pan-offset-x;
+                        y: (parent.height * qpin.y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 - 40px + root.map-pan-offset-y;
+                        width: 34px;
+                        height: 42px;
+                        opacity: qpin.done ? 0.55 : 1.0;
+                        Rectangle {
+                            x: 14px;
+                            y: 30px;
+                            width: 6px;
+                            height: 12px;
+                            background: root.type-colors[qpin.kind];
+                        }
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            border-radius: 17px;
+                            background: root.type-colors[qpin.kind];
+                            border-width: 2px;
+                            border-color: #ffffff;
+                            TypeIcon {
+                                x: 7px;
+                                y: 7px;
+                                kind: qpin.kind;
+                                icon-color: #ffffff;
+                                icon-size: 20px;
+                            }
+                        }
+                    }
                     // The pin, drawn where the user tapped (or at
                     // the centre for DROP PIN HERE). It moves when
                     // the map pans or zooms — its position comes
@@ -1717,13 +1786,13 @@ export component AppWindow inherits Window {
                     // too, so it stays glued to its street while
                     // the layer translates under the finger.
                     if root.has-pin && root.pin-visible: GiftMark {
-                        x: (parent.width * root.pin-x - parent.width / 2) * root.zoom-scale-a + parent.width / 2 - 26px + root.map-pan-offset-x;
-                        y: (parent.height * root.pin-y - parent.height / 2) * root.zoom-scale-a + parent.height / 2 - 26px + root.map-pan-offset-y;
+                        x: (parent.width * root.pin-x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 - 26px + root.map-pan-offset-x;
+                        y: (parent.height * root.pin-y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 - 26px + root.map-pan-offset-y;
                         box-size: 52px;
                     }
                     if root.has-pin && root.pin-visible: Rectangle {
-                        x: (parent.width * root.pin-x + 14px - parent.width / 2) * root.zoom-scale-a + parent.width / 2 + root.map-pan-offset-x;
-                        y: (parent.height * root.pin-y - 34px - parent.height / 2) * root.zoom-scale-a + parent.height / 2 + root.map-pan-offset-y;
+                        x: (parent.width * root.pin-x + 14px - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 + root.map-pan-offset-x;
+                        y: (parent.height * root.pin-y - 34px - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 + root.map-pan-offset-y;
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
@@ -1775,110 +1844,115 @@ export component AppWindow inherits Window {
                     // wraps the map TouchArea: while a pinch is
                     // active it intercepts other events, so a
                     // pinch never also drops a pin or pans.
+                    // v0.3.27 pin-drop fix: a pin drops ONLY on a
+                    // clean tap (straight click on the spot).
+                    // This state machine mirrors map::MapGesture
+                    // in Rust (10px travel, same thresholds);
+                    // Rust re-checks duration/pinch/press before
+                    // any pin actually drops. Pinch, second
+                    // finger, pan, fling, and sheet/header
+                    // release-through can never drop a pin.
                     pinch := ScaleRotateGestureHandler {
-                        started => { root.pinch-started(); }
-                        updated => { root.pinch-updated(self.scale); }
-                        ended => { root.pinch-ended(); }
-                        cancelled => { root.pinch-ended(); }
-                    map-touch := TouchArea {
-                        // v0.3.8: NO double-clicked handler here
-                        // any more — it fired zoom-map(1) AND the
-                        // pointer-up below dropped a pin, so a
-                        // double-tap zoomed AND re-dropped the
-                        // pin. Double-tap is now detected in
-                        // Rust (is_double_tap in drop-pin-at):
-                        // the second tap within 400ms at the
-                        // same spot zooms in instead of dropping
-                        // a second pin. One path, no double zoom.
-                        pointer-event(event) => {
-                            if (event.kind == PointerEventKind.down) {
-                                // v0.3.15 [hit] log (see the
-                                // callback declaration): report
-                                // the tap's fractions to Rust.
-                                root.map-pointer-down(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height);
-                                creator-focus.focus();
-                                // v0.3.8: a map tap also hides the
-                                // top search suggestions (Apple
-                                // Maps behaviour — tapping the map
-                                // dismisses search).
-                                root.show-suggestions = false;
-                                root.menu-open = false;
-                                // v0.3.6: a map tap resets the
-                                // focus-scroll guard, so the next
-                                // field tap scrolls exactly once
-                                // again instead of never scrolling.
-                                root.last-focus-field = -1;
-                                root.map-drag-x = map-touch.mouse-x;
-                                root.map-drag-y = map-touch.mouse-y;
-                                root.map-dragging = false;
-                            } else if (event.kind == PointerEventKind.up) {
-                                if (!root.map-dragging) {
-                                    root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height);
-                                } else {
-                                    // v0.3.23: commit the residual
-                                    // pan offset (the part under
-                                    // the half-tile threshold),
-                                    // then start the fling from
-                                    // the drag's velocity — the
-                                    // map glides on after release
-                                    // instead of stopping dead.
-                                    root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
-                                    root.map-pan-offset-x = 0px;
-                                    root.map-pan-offset-y = 0px;
-                                    root.pan-released();
-                                }
-                                root.map-dragging = false;
-                            } else if (event.kind == PointerEventKind.cancel) {
+                        started => {
+                            root.pinch-active = true;
+                            root.map-gesture-invalid = true;
+                            root.map-press-active = false;
+                            // Commit any partial pan so the layer
+                            // does not snap when the pinch takes over.
+                            if (root.map-dragging) {
+                                root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
                                 root.map-pan-offset-x = 0px;
                                 root.map-pan-offset-y = 0px;
                                 root.map-dragging = false;
                             }
+                            root.pinch-started();
+                        }
+                        updated => { root.pinch-updated(self.scale); }
+                        ended => {
+                            root.pinch-active = false;
+                            // Stay invalid until the next fresh
+                            // press: fingers still down after a
+                            // pinch must not drop a pin on lift.
+                            root.pinch-ended();
+                        }
+                        cancelled => {
+                            root.pinch-active = false;
+                            root.pinch-ended();
+                        }
+                    map-touch := TouchArea {
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down) {
+                                root.map-pointer-down(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                creator-focus.focus();
+                                root.show-suggestions = false;
+                                root.menu-open = false;
+                                root.last-focus-field = -1;
+                                if (root.pinch-active || root.map-press-active) {
+                                    // Second finger / pinch finger:
+                                    // poison the gesture.
+                                    root.map-gesture-invalid = true;
+                                    root.map-press-active = false;
+                                } else {
+                                    root.map-press-active = true;
+                                    root.map-gesture-invalid = false;
+                                    root.map-press-x = map-touch.mouse-x;
+                                    root.map-press-y = map-touch.mouse-y;
+                                    root.map-drag-x = map-touch.mouse-x;
+                                    root.map-drag-y = map-touch.mouse-y;
+                                    root.map-dragging = false;
+                                }
+                            } else if (event.kind == PointerEventKind.up) {
+                                if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
+                                    if (!root.map-dragging
+                                        && map-touch.mouse-x - root.map-press-x <= 10px
+                                        && root.map-press-x - map-touch.mouse-x <= 10px
+                                        && map-touch.mouse-y - root.map-press-y <= 10px
+                                        && root.map-press-y - map-touch.mouse-y <= 10px) {
+                                        root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                    } else if (root.map-dragging) {
+                                        root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
+                                        root.map-pan-offset-x = 0px;
+                                        root.map-pan-offset-y = 0px;
+                                        root.pan-released();
+                                    }
+                                }
+                                // Release with no press on the map
+                                // (sheet/header release-through)
+                                // falls through here and does
+                                // nothing — no stray pin.
+                                root.map-press-active = false;
+                                root.map-dragging = false;
+                            } else if (event.kind == PointerEventKind.cancel) {
+                                root.map-pan-offset-x = 0px;
+                                root.map-pan-offset-y = 0px;
+                                root.map-press-active = false;
+                                root.map-dragging = false;
+                                root.map-gesture-invalid = true;
+                                root.map-gesture-cancel();
+                            }
                         }
                         moved => {
-                            // v0.3.23 photo-smooth pan: the layer
-                            // translates CONTINUOUSLY in Slint,
-                            // pixel by pixel, with NO Rust round
-                            // trip and NO tile re-layout — the
-                            // offset properties above are the
-                            // whole drag. Rust only commits the
-                            // centre (pan-map-by) when the
-                            // accumulated offset passes half a
-                            // tile (~80px), and samples the
-                            // velocity for the release fling.
-                            // That is what 0.3.22 still did
-                            // wrong: every `moved` event called
-                            // pan-map-by, which re-quantized the
-                            // centre to the tile grid and rebuilt
-                            // the whole 32-image tile model (and
-                            // set map-loading whenever any tile
-                            // missed) — so the map stepped and
-                            // flashed on every little move.
-                            // The 16px threshold still decides
-                            // tap vs drag first, so a tap never
-                            // pans; and `moved` also fires on
-                            // hover without a press (desktop
-                            // mouse), which the map-dragging
-                            // guard keeps from panning.
-                            if (map-touch.mouse-x - map-touch.pressed-x > 16px || map-touch.pressed-x - map-touch.mouse-x > 16px || map-touch.mouse-y - map-touch.pressed-y > 16px || map-touch.pressed-y - map-touch.mouse-y > 16px) {
-                                root.map-dragging = true;
-                            }
-                            if (root.map-dragging) {
-                                root.map-pan-offset-x = root.map-pan-offset-x + (map-touch.mouse-x - root.map-drag-x);
-                                root.map-pan-offset-y = root.map-pan-offset-y + (map-touch.mouse-y - root.map-drag-y);
-                                root.pan-moved((map-touch.mouse-x - root.map-drag-x) / 1px, (map-touch.mouse-y - root.map-drag-y) / 1px);
-                                // Half a tile: commit the centre
-                                // and reset the offset, so the
-                                // layer never drifts far from the
-                                // grid and the tiles refresh
-                                // smoothly mid-drag.
-                                if (root.map-pan-offset-x > 80px || root.map-pan-offset-x < -80px || root.map-pan-offset-y > 80px || root.map-pan-offset-y < -80px) {
-                                    root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
-                                    root.map-pan-offset-x = 0px;
-                                    root.map-pan-offset-y = 0px;
+                            if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
+                                root.map-gesture-moved(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                if (map-touch.mouse-x - root.map-press-x > 10px || root.map-press-x - map-touch.mouse-x > 10px || map-touch.mouse-y - root.map-press-y > 10px || root.map-press-y - map-touch.mouse-y > 10px) {
+                                    root.map-dragging = true;
                                 }
+                                if (root.map-dragging) {
+                                    root.map-pan-offset-x = root.map-pan-offset-x + (map-touch.mouse-x - root.map-drag-x);
+                                    root.map-pan-offset-y = root.map-pan-offset-y + (map-touch.mouse-y - root.map-drag-y);
+                                    root.pan-moved((map-touch.mouse-x - root.map-drag-x) / 1px, (map-touch.mouse-y - root.map-drag-y) / 1px);
+                                    // v0.3.27: commit at 3/4 tile —
+                                    // fewer tile-model rebuilds
+                                    // mid-drag, freer movement.
+                                    if (root.map-pan-offset-x > root.map-tile-px * 0.75 || root.map-pan-offset-x < -root.map-tile-px * 0.75 || root.map-pan-offset-y > root.map-tile-px * 0.75 || root.map-pan-offset-y < -root.map-tile-px * 0.75) {
+                                        root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
+                                        root.map-pan-offset-x = 0px;
+                                        root.map-pan-offset-y = 0px;
+                                    }
+                                }
+                                root.map-drag-x = map-touch.mouse-x;
+                                root.map-drag-y = map-touch.mouse-y;
                             }
-                            root.map-drag-x = map-touch.mouse-x;
-                            root.map-drag-y = map-touch.mouse-y;
                         }
                     }
                     }

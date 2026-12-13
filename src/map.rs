@@ -22,7 +22,7 @@
 use serde::Deserialize;
 
 /// Required Nominatim User-Agent. Identifies the app and its author.
-pub const USER_AGENT: &str = "QuestDrop/0.3.26 (RaggedyBlueBox)";
+pub const USER_AGENT: &str = "QuestDrop/0.3.27 (RaggedyBlueBox)";
 
 /// Top search bar geometry, in Slint logical px (phone layout).
 /// v0.3.10: the 0.3.9 fix for the dead top edge did NOT land
@@ -438,7 +438,7 @@ pub fn lerp_centre(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
 /// read as a glide, short enough to never feel slow. Same
 /// duration as the sheet's 250ms slide, so the two motions
 /// feel like one UI.
-pub const CENTRE_ANIM_MS: u64 = 300;
+pub const CENTRE_ANIM_MS: u64 = 220;
 
 /// Sheet snap decision (v0.3.22): at release, the sheet snaps
 /// to the state the drag points at. `offset` is the sheet's
@@ -577,14 +577,134 @@ pub fn pan_step(zoom: u8) -> (f64, f64) {
     (step_lat, step_lon)
 }
 
-/// Tap vs drag (v0.3.1): a press-release whose end is within 16px
-/// of its start is a tap (drop a pin); anything further is a drag
-/// (pan the map). The 0.3.0 Ramus test showed a swipe dropping a
-/// pin at its endpoint instead of panning, because the map used
-/// TouchArea.clicked, which fires on any release inside the area.
-/// The Slint side now decides with this helper's threshold.
+/// Tap vs drag: a press-release whose end is within
+/// TAP_MAX_MOVE_PX of its start is a tap (drop a pin); anything
+/// further is a drag (pan the map). v0.3.27 tightens 16px -> 10px:
+/// Yaro on his real phone said pin-dropping "responds to
+/// literally every touch" including zooming — a pin must drop
+/// ONLY on a straight click on the spot, never when the map
+/// moved or zoomed. The full state machine is MapGesture below;
+/// the Slint side mirrors these exact thresholds for routing
+/// (pan vs tap), and Rust re-checks with MapGesture before any
+/// pin actually drops, so neither layer alone can drop one.
+pub const TAP_MAX_MOVE_PX: f64 = 10.0;
+/// A clean tap is also SHORT. A press held longer than this is
+/// a long-press, not a pin drop.
+pub const TAP_MAX_MS: u128 = 500;
+
 pub fn is_tap(dx_px: f64, dy_px: f64) -> bool {
-    dx_px.abs() <= 16.0 && dy_px.abs() <= 16.0
+    dx_px.abs() <= TAP_MAX_MOVE_PX && dy_px.abs() <= TAP_MAX_MOVE_PX
+}
+
+/// What a finished map gesture was (v0.3.27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureOutcome {
+    /// Single finger, short, barely moved, no pinch: drop a pin.
+    CleanTap,
+    /// The finger travelled: it was a pan/fling, never a pin.
+    Pan,
+    /// Pinch, second finger, long-press, cancel, or a release
+    /// with no matching press on the map (sheet/header button
+    /// release-through): nothing happens.
+    Ignored,
+}
+
+/// Map gesture classifier (v0.3.27) — the unit-tested source of
+/// truth for "may this touch drop a pin". Root causes it closes:
+/// (1) a second finger's down reset the Slint drag flag, so the
+/// pinch release looked like a tap; (2) a fast flick whose moved
+/// events were coalesced never crossed the drag threshold in
+/// `moved`, so the release dropped a pin at the flick endpoint;
+/// (3) a release with no press on the map at all (Leave room
+/// fires on press, the sheet moves, the release lands on the
+/// map — Ramus 0.3.26 stray pin); (4) no duration limit, so a
+/// long press dropped a pin; (5) pinch state was never consulted
+/// on release. Every one of those now ends in Ignored/Pan.
+#[derive(Debug, Clone, Default)]
+pub struct MapGesture {
+    press: Option<(f64, f64)>,
+    max_move_px: f64,
+    invalid: bool,
+    pinch_active: bool,
+}
+
+impl MapGesture {
+    /// A finger went down on the map at (x, y) logical px.
+    /// Returns true when this press may still become a clean tap.
+    /// A down while a press is already active is a second finger;
+    /// a down during a pinch is part of the pinch — both poison
+    /// the gesture so its release can never drop a pin.
+    pub fn down(&mut self, x: f64, y: f64) -> bool {
+        if self.pinch_active || self.press.is_some() {
+            self.invalid = true;
+            self.press = None;
+            return false;
+        }
+        self.press = Some((x, y));
+        self.max_move_px = 0.0;
+        self.invalid = false;
+        true
+    }
+
+    /// The finger moved to (x, y). Tracks the FURTHEST point from
+    /// the press, so dragging out and back is still a pan.
+    /// Returns true once the gesture is a drag.
+    pub fn moved(&mut self, x: f64, y: f64) -> bool {
+        if let Some((px, py)) = self.press {
+            let d = (x - px).abs().max((y - py).abs());
+            if d > self.max_move_px {
+                self.max_move_px = d;
+            }
+        }
+        self.max_move_px > TAP_MAX_MOVE_PX
+    }
+
+    /// A pinch started: whatever the single finger was doing, it
+    /// is a zoom now, never a pin.
+    pub fn pinch_started(&mut self) {
+        self.pinch_active = true;
+        self.invalid = true;
+        self.press = None;
+    }
+
+    /// The pinch ended. The gesture stays poisoned until the
+    /// NEXT fresh press — fingers still on the glass after a
+    /// pinch must not drop a pin when they lift.
+    pub fn pinch_ended(&mut self) {
+        self.pinch_active = false;
+        self.invalid = true;
+        self.press = None;
+    }
+
+    /// The system cancelled the touch: nothing happens.
+    pub fn cancel(&mut self) {
+        self.press = None;
+        self.invalid = true;
+    }
+
+    /// The finger lifted at (x, y) after `duration_ms`. The
+    /// release position counts toward travel (coalesced moved
+    /// events can hide a flick until the release itself).
+    pub fn up(&mut self, x: f64, y: f64, duration_ms: u128) -> GestureOutcome {
+        let press = self.press.take();
+        if self.invalid || self.pinch_active {
+            return GestureOutcome::Ignored;
+        }
+        let Some((px, py)) = press else {
+            // Release with no press on the map: a sheet/header
+            // button fired on press and the release fell through
+            // to the map. Never a pin.
+            return GestureOutcome::Ignored;
+        };
+        let travel = self.max_move_px.max((x - px).abs().max((y - py).abs()));
+        if travel > TAP_MAX_MOVE_PX {
+            return GestureOutcome::Pan;
+        }
+        if duration_ms > TAP_MAX_MS {
+            return GestureOutcome::Ignored;
+        }
+        GestureOutcome::CleanTap
+    }
 }
 
 /// New map centre after dragging the map by (dfx, dfy) fractions
@@ -843,9 +963,9 @@ mod tests {
         // v0.3.1: a short press-release is a tap, a longer move is
         // a drag. The threshold is 16px in either axis.
         assert!(is_tap(0.0, 0.0));
-        assert!(is_tap(16.0, 16.0));
+        assert!(is_tap(10.0, 10.0));
         assert!(is_tap(-10.0, 5.0));
-        assert!(!is_tap(17.0, 0.0));
+        assert!(!is_tap(11.0, 0.0));
         assert!(!is_tap(0.0, -100.0));
         assert!(!is_tap(200.0, 300.0), "the 0.3.0 swipe was hundreds of px");
         // Dragging right by a quarter of the map moves the centre
@@ -862,6 +982,70 @@ mod tests {
         // Dragging down moves the centre north (content follows finger).
         let (lat2, _) = pan_centre_by_fraction(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM, 0.0, 0.25);
         assert!(lat2 > DEFAULT_LAT);
+    }
+
+    #[test]
+    fn gesture_clean_tap_drops_pin() {
+        // v0.3.27: ONLY a straight click drops a pin — single
+        // finger, short, barely moved.
+        let mut g = MapGesture::default();
+        assert!(g.down(240.0, 450.0));
+        assert!(!g.moved(244.0, 453.0));
+        assert_eq!(g.up(244.0, 453.0, 120), GestureOutcome::CleanTap);
+    }
+
+    #[test]
+    fn gesture_pan_never_drops_pin() {
+        let mut g = MapGesture::default();
+        g.down(240.0, 450.0);
+        assert!(g.moved(240.0, 380.0), "70px travel is a drag");
+        assert_eq!(g.up(240.0, 380.0, 200), GestureOutcome::Pan);
+        // Drag out and back to the start is still a pan.
+        let mut g = MapGesture::default();
+        g.down(240.0, 450.0);
+        g.moved(300.0, 450.0);
+        g.moved(241.0, 451.0);
+        assert_eq!(g.up(241.0, 451.0, 300), GestureOutcome::Pan);
+        // Coalesced moved events: no moved crossed the threshold,
+        // but the release itself is far from the press (fast flick).
+        let mut g = MapGesture::default();
+        g.down(240.0, 450.0);
+        assert_eq!(g.up(240.0, 300.0, 90), GestureOutcome::Pan);
+    }
+
+    #[test]
+    fn gesture_pinch_never_drops_pin() {
+        // Pinch starts mid-press, fingers lift after: no pin.
+        let mut g = MapGesture::default();
+        g.down(200.0, 450.0);
+        g.pinch_started();
+        g.pinch_ended();
+        assert_eq!(g.up(200.0, 450.0, 400), GestureOutcome::Ignored);
+        // A fresh clean tap AFTER the pinch works again.
+        assert!(g.down(240.0, 450.0));
+        assert_eq!(g.up(240.0, 450.0, 100), GestureOutcome::CleanTap);
+        // Second finger down without a pinch event poisons it too.
+        let mut g = MapGesture::default();
+        g.down(200.0, 450.0);
+        assert!(!g.down(280.0, 450.0), "second finger is not a tap");
+        assert_eq!(g.up(200.0, 450.0, 200), GestureOutcome::Ignored);
+    }
+
+    #[test]
+    fn gesture_release_without_press_never_drops_pin() {
+        // Leave room / OPEN ROOM release-through: the release
+        // lands on the map but no press ever did.
+        let mut g = MapGesture::default();
+        assert_eq!(g.up(240.0, 200.0, 50), GestureOutcome::Ignored);
+        // Long press is not a pin drop either.
+        let mut g = MapGesture::default();
+        g.down(240.0, 450.0);
+        assert_eq!(g.up(240.0, 450.0, TAP_MAX_MS + 1), GestureOutcome::Ignored);
+        // Cancelled touch: nothing.
+        let mut g = MapGesture::default();
+        g.down(240.0, 450.0);
+        g.cancel();
+        assert_eq!(g.up(240.0, 450.0, 100), GestureOutcome::Ignored);
     }
 
     #[test]
