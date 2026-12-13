@@ -127,6 +127,21 @@ pin path synchronously the moment a second pointer exists,
 so no release, however Slint routes it, can drop or commit
 a pin. One touch, one tap, only.
 
+## 5. Multi-touch coordinates (`lib.rs`, `androidwindowadapter.rs`) — v0.3.35
+
+The change-4 hook now also carries the action pointer
+index, the first two pointers' raw surface coordinates,
+and the surface size, and Move events with 2+ pointers
+are notified (action 5). The app forwards the real
+two-pointer sequence to the MapLibre MapView so its
+native pinch detector drives the camera. The v0.3.34
+pinch path (Slint scale -> per-event
+`animateCamera(zoomBy, 0)`) crashed on Yaro's real phone
+while zooming: `animateCamera` with duration <= 0 throws
+`IllegalArgumentException` (bytecode-verified in the
+MapLibre 13.8.0 AAR), uncaught on the main thread.
+Ramus passed because it cannot pinch.
+
 ## Licence
 
 The original crate is Copyright © SixtyFPS GmbH, licensed

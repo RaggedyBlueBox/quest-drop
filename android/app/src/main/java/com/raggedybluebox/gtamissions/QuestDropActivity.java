@@ -2,6 +2,7 @@ package com.raggedybluebox.gtamissions;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
 import android.os.Handler;
@@ -22,7 +23,6 @@ import org.maplibre.android.maps.MapLibreMapOptions;
 import org.maplibre.android.maps.MapView;
 import org.maplibre.android.maps.Style;
 import org.maplibre.android.maps.UiSettings;
-import org.maplibre.android.offline.OfflineManager;
 import org.maplibre.android.style.expressions.Expression;
 import org.maplibre.android.style.layers.CircleLayer;
 import org.maplibre.android.style.layers.PropertyFactory;
@@ -47,6 +47,21 @@ import java.nio.charset.StandardCharsets;
 // else never drops a pin) and forwards map gestures here via
 // JNI as synthesized MotionEvents so MapLibre's own detectors
 // give photo-smooth pan/pinch/double-tap.
+//
+// v0.3.35 crash fix: Yaro's real phone crashed specifically
+// while zooming (Ramus emulator passed). Suspects, all fixed
+// here: (1) pinch drove a per-event animateCamera(zoomBy, 0)
+// flood instead of native multi-touch forwarding — pinch now
+// forwards the real two-pointer MotionEvent sequence;
+// (2) synthesized event streams could be inconsistent
+// (UP/CANCEL/POINTER_* with no matching DOWN, duplicate
+// DOWN) and any exception inside a posted runnable crashed
+// the app — a gesture state machine now sanitizes the
+// stream and every entry point is try/catch guarded;
+// (3) NaN/Infinity/huge camera values are clamped before
+// they reach native code; (4) MapLibre/Vulkan init failure
+// reports mapFailed so Rust falls back to the CPU vector
+// renderer instead of crash-looping.
 public class QuestDropActivity extends NativeActivity {
     private static final String TAG = "QuestDropMap";
     private MapView mapView;
@@ -62,69 +77,127 @@ public class QuestDropActivity extends NativeActivity {
     public static volatile double camLon = -80.1300;
     public static volatile double camZoom = 15.0;
     public static volatile boolean mapReady = false;
+    // v0.3.35: Rust polls this; true = degrade to CPU map.
+    public static volatile boolean mapFailed = false;
+
+    // v0.3.35 synthesized-gesture state machine (main thread
+    // only): 0 idle, 1 one pointer down, 2 two pointers down.
+    private static int gestureState = 0;
+    // Coalesced one-finger zoom-drag delta (main thread only).
+    private double pendingZoomDelta = 0.0;
+    private float pendingZoomFx = 0.5f;
+    private float pendingZoomFy = 0.5f;
+    private boolean zoomFlushScheduled = false;
+
+    private static float saneFrac(float v) {
+        return Float.isFinite(v) ? Math.max(0f, Math.min(1f, v)) : 0.5f;
+    }
+    private static double sane(double v, double lo, double hi, double fallback) {
+        return Double.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        MapLibre.getInstance(this);
+        try {
+            // Vulkan preflight: the Vulkan SDK variant needs
+            // a real Vulkan driver. No driver = graceful CPU
+            // fallback, never a native crash on zoom.
+            boolean hasVulkan = getPackageManager().hasSystemFeature(
+                    PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x400003);
+            if (!hasVulkan) {
+                Log.e(TAG, "no Vulkan 1.0.3+ hardware feature; CPU map fallback");
+                mapFailed = true;
+            } else {
+                MapLibre.getInstance(this);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "MapLibre init failed; CPU map fallback", t);
+            mapFailed = true;
+        }
         super.onCreate(savedInstanceState);
         setIntent(getIntent());
         staticActivity = this;
-        MapLibreMapOptions options = MapLibreMapOptions.createFromAttributes(this)
-                .textureMode(false)
-                .camera(new CameraPosition.Builder()
-                        .target(new LatLng(camLat, camLon))
-                        .zoom(camZoom)
-                        .build());
-        mapView = new MapView(this, options);
-        staticMapView = mapView;
-        ViewGroup decor = (ViewGroup) getWindow().getDecorView();
-        decor.addView(mapView, 0, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        makeNativeSurfaceTranslucent(decor);
-        mapView.onCreate(savedInstanceState);
-        mapView.getMapAsync(m -> {
-            map = m;
-            UiSettings ui = map.getUiSettings();
-            ui.setRotateGesturesEnabled(false);
-            ui.setTiltGesturesEnabled(false);
-            ui.setCompassEnabled(false);
-            ui.setLogoEnabled(false);
-            ui.setAttributionEnabled(false);
-            map.setMinZoomPreference(3.0);
-            map.setMaxZoomPreference(19.0);
-            mapView.addOnDidFailLoadingMapListener(error ->
-                    Log.e(TAG, "map load failed: " + error));
-            map.addOnCameraMoveListener(this::publishCamera);
-            map.addOnCameraIdleListener(this::publishCamera);
-            loadStyle(night);
-            mapReady = true;
-            publishCamera();
-            Log.i(TAG, "map ready");
-        });
+        if (mapFailed) return;
+        try {
+            MapLibreMapOptions options = MapLibreMapOptions.createFromAttributes(this)
+                    .textureMode(false)
+                    .camera(new CameraPosition.Builder()
+                            .target(new LatLng(camLat, camLon))
+                            .zoom(camZoom)
+                            .build());
+            mapView = new MapView(this, options);
+            staticMapView = mapView;
+            ViewGroup decor = (ViewGroup) getWindow().getDecorView();
+            decor.addView(mapView, 0, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            makeNativeSurfaceTranslucent(decor);
+            mapView.onCreate(savedInstanceState);
+            mapView.getMapAsync(m -> {
+                try {
+                    map = m;
+                    UiSettings ui = map.getUiSettings();
+                    ui.setRotateGesturesEnabled(false);
+                    ui.setTiltGesturesEnabled(false);
+                    ui.setCompassEnabled(false);
+                    ui.setLogoEnabled(false);
+                    ui.setAttributionEnabled(false);
+                    map.setMinZoomPreference(3.0);
+                    map.setMaxZoomPreference(19.0);
+                    mapView.addOnDidFailLoadingMapListener(error ->
+                            Log.e(TAG, "map load failed: " + error));
+                    map.addOnCameraMoveListener(this::publishCamera);
+                    map.addOnCameraIdleListener(this::publishCamera);
+                    loadStyle(night);
+                    mapReady = true;
+                    publishCamera();
+                    Log.i(TAG, "map ready");
+                } catch (Throwable t) {
+                    Log.e(TAG, "map async init failed; CPU map fallback", t);
+                    mapFailed = true;
+                    mapReady = false;
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "MapView creation failed; CPU map fallback", t);
+            mapFailed = true;
+            mapReady = false;
+        }
     }
 
     private void publishCamera() {
-        if (map == null) return;
-        CameraPosition c = map.getCameraPosition();
-        if (c.target != null) {
-            camLat = c.target.getLatitude();
-            camLon = c.target.getLongitude();
+        try {
+            if (map == null) return;
+            CameraPosition c = map.getCameraPosition();
+            if (c.target != null) {
+                camLat = c.target.getLatitude();
+                camLon = c.target.getLongitude();
+            }
+            camZoom = c.zoom;
+        } catch (Throwable t) {
+            Log.e(TAG, "publishCamera failed", t);
         }
-        camZoom = c.zoom;
     }
 
     private boolean styleLoadedOnce = false;
     private void loadStyle(boolean nightTheme) {
-        if (map == null) return;
-        if (styleLoadedOnce && night == nightTheme) return;
-        styleLoadedOnce = true;
-        night = nightTheme;
-        String json = readAsset(nightTheme ? "vice-night.json" : "vice-day.json");
-        map.setStyle(new Style.Builder().fromJson(json), style -> {
-            addPinLayers(style);
-            Log.i(TAG, "style loaded night=" + nightTheme);
-        });
+        try {
+            if (map == null) return;
+            if (styleLoadedOnce && night == nightTheme) return;
+            styleLoadedOnce = true;
+            night = nightTheme;
+            String json = readAsset(nightTheme ? "vice-night.json" : "vice-day.json");
+            map.setStyle(new Style.Builder().fromJson(json), style -> {
+                try {
+                    addPinLayers(style);
+                    Log.i(TAG, "style loaded night=" + nightTheme);
+                } catch (Throwable t) {
+                    Log.e(TAG, "addPinLayers failed", t);
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "loadStyle failed", t);
+        }
     }
 
     private void addPinLayers(Style style) {
@@ -189,23 +262,98 @@ public class QuestDropActivity extends NativeActivity {
         setIntent(intent);
     }
 
+    // v0.3.35: dispatch one synthesized event through the
+    // gesture state machine. Inconsistent sequences (the
+    // real-phone zoom crash suspect) are dropped, never
+    // dispatched: MOVE/UP/CANCEL/POINTER_* with no matching
+    // DOWN, duplicate DOWN, POINTER_DOWN while already
+    // two-pointer, POINTER_UP while one-pointer.
+    private static void dispatchSanitized(MapView mv, int maskedAction,
+                                          int actionIndex, int count,
+                                          float[] xs, float[] ys) {
+        try {
+            if (mv == null || mv.getWidth() <= 0 || mv.getHeight() <= 0) return;
+            long now = android.os.SystemClock.uptimeMillis();
+            switch (maskedAction) {
+                case MotionEvent.ACTION_DOWN:
+                    if (gestureState != 0) return;
+                    gestureState = 1;
+                    touchDownTime = now;
+                    count = 1;
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (gestureState != 1) return;
+                    gestureState = 2;
+                    count = 2;
+                    actionIndex = 1;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (gestureState == 0) return;
+                    count = gestureState;
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (gestureState != 2) return;
+                    gestureState = 1;
+                    count = 2;
+                    actionIndex = Math.max(0, Math.min(1, actionIndex));
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (gestureState == 0) return;
+                    count = 1;
+                    gestureState = 0;
+                    break;
+                default:
+                    return;
+            }
+            if (touchDownTime <= 0 || touchDownTime > now) touchDownTime = now;
+            MotionEvent.PointerProperties[] props =
+                    new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords =
+                    new MotionEvent.PointerCoords[count];
+            for (int i = 0; i < count; i++) {
+                props[i] = new MotionEvent.PointerProperties();
+                props[i].id = i;
+                props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+                coords[i] = new MotionEvent.PointerCoords();
+                coords[i].x = saneFrac(xs[i]) * mv.getWidth();
+                coords[i].y = saneFrac(ys[i]) * mv.getHeight();
+                coords[i].pressure = 1f;
+                coords[i].size = 1f;
+            }
+            int action = maskedAction;
+            if (maskedAction == MotionEvent.ACTION_POINTER_DOWN
+                    || maskedAction == MotionEvent.ACTION_POINTER_UP) {
+                action = maskedAction
+                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+            }
+            MotionEvent ev = MotionEvent.obtain(touchDownTime, now, action, count,
+                    props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
+            try {
+                mv.dispatchTouchEvent(ev);
+            } finally {
+                ev.recycle();
+            }
+        } catch (Throwable t) {
+            // A gesture must never crash the app.
+            Log.e(TAG, "dispatchSanitized failed action=" + maskedAction, t);
+            gestureState = 0;
+        }
+    }
+
     public static void forwardTouch(int action, float fx, float fy) {
         MapView mv = staticMapView;
-        if (mv == null) return;
+        if (mv == null || mapFailed) return;
         mv.post(() -> {
-            float px = fx * mv.getWidth();
-            float py = fy * mv.getHeight();
-            long now = android.os.SystemClock.uptimeMillis();
             int act;
             switch (action) {
-                case 0: act = MotionEvent.ACTION_DOWN; touchDownTime = now; break;
+                case 0: act = MotionEvent.ACTION_DOWN; break;
                 case 1: act = MotionEvent.ACTION_UP; break;
                 case 3: act = MotionEvent.ACTION_CANCEL; break;
                 default: act = MotionEvent.ACTION_MOVE; break;
             }
-            MotionEvent ev = MotionEvent.obtain(touchDownTime, now, act, px, py, 0);
-            mv.dispatchTouchEvent(ev);
-            ev.recycle();
+            dispatchSanitized(mv, act, 0, 1,
+                    new float[]{fx, fx}, new float[]{fy, fy});
         });
     }
 
@@ -213,34 +361,10 @@ public class QuestDropActivity extends NativeActivity {
                                          float fx0, float fy0, float fx1, float fy1,
                                          int pointerCount) {
         MapView mv = staticMapView;
-        if (mv == null) return;
-        mv.post(() -> {
-            long now = android.os.SystemClock.uptimeMillis();
-            if (maskedAction == MotionEvent.ACTION_DOWN) touchDownTime = now;
-            int count = Math.max(1, Math.min(2, pointerCount));
-            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-            float[][] frac = {{fx0, fy0}, {fx1, fy1}};
-            for (int i = 0; i < count; i++) {
-                props[i] = new MotionEvent.PointerProperties();
-                props[i].id = i;
-                props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
-                coords[i] = new MotionEvent.PointerCoords();
-                coords[i].x = frac[i][0] * mv.getWidth();
-                coords[i].y = frac[i][1] * mv.getHeight();
-                coords[i].pressure = 1f;
-                coords[i].size = 1f;
-            }
-            int action = maskedAction;
-            if (maskedAction == MotionEvent.ACTION_POINTER_DOWN
-                    || maskedAction == MotionEvent.ACTION_POINTER_UP) {
-                action = maskedAction | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
-            }
-            MotionEvent ev = MotionEvent.obtain(touchDownTime, now, action, count,
-                    props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
-            mv.dispatchTouchEvent(ev);
-            ev.recycle();
-        });
+        if (mv == null || mapFailed) return;
+        mv.post(() -> dispatchSanitized(mv, maskedAction, actionIndex,
+                Math.max(1, Math.min(2, pointerCount)),
+                new float[]{fx0, fx1}, new float[]{fy0, fy1}));
     }
 
     public static void setTheme(boolean nightTheme) {
@@ -252,68 +376,121 @@ public class QuestDropActivity extends NativeActivity {
     public static void flyTo(double lat, double lon, double zoom) {
         QuestDropActivity a = staticActivity;
         if (a == null) return;
+        double la = sane(lat, -85, 85, camLat);
+        double lo = sane(lon, -180, 180, camLon);
+        double z = sane(zoom, 3, 19, camZoom);
         a.handler.post(() -> {
-            if (a.map == null) return;
-            a.map.animateCamera(CameraUpdateFactory.newCameraPosition(
-                    new CameraPosition.Builder()
-                            .target(new LatLng(lat, lon)).zoom(zoom).build()), 650);
+            try {
+                if (a.map == null) return;
+                a.map.animateCamera(CameraUpdateFactory.newCameraPosition(
+                        new CameraPosition.Builder()
+                                .target(new LatLng(la, lo)).zoom(z).build()), 650);
+            } catch (Throwable t) {
+                Log.e(TAG, "flyTo failed", t);
+            }
         });
     }
 
     public static void moveTo(double lat, double lon, double zoom) {
         QuestDropActivity a = staticActivity;
         if (a == null) return;
+        double la = sane(lat, -85, 85, camLat);
+        double lo = sane(lon, -180, 180, camLon);
+        double z = sane(zoom, 3, 19, camZoom);
         a.handler.post(() -> {
-            if (a.map == null) return;
-            a.map.moveCamera(CameraUpdateFactory.newCameraPosition(
-                    new CameraPosition.Builder()
-                            .target(new LatLng(lat, lon)).zoom(zoom).build()));
-            a.publishCamera();
+            try {
+                if (a.map == null) return;
+                a.map.moveCamera(CameraUpdateFactory.newCameraPosition(
+                        new CameraPosition.Builder()
+                                .target(new LatLng(la, lo)).zoom(z).build()));
+                a.publishCamera();
+            } catch (Throwable t) {
+                Log.e(TAG, "moveTo failed", t);
+            }
         });
     }
 
+    // v0.3.35: one-finger double-tap-drag zoom only (pinch is
+    // native multi-touch now). Deltas coalesce to one
+    // moveCamera per frame — no animateCamera(..., 0) flood.
     public static void zoomBy(double zoomDelta, float fx, float fy) {
         QuestDropActivity a = staticActivity;
-        if (a == null) return;
+        if (a == null || mapFailed) return;
+        double d = sane(zoomDelta, -0.5, 0.5, 0.0);
+        if (d == 0.0) return;
         a.handler.post(() -> {
-            if (a.map == null || a.mapView == null) return;
-            android.graphics.Point p = new android.graphics.Point(
-                    (int) (fx * a.mapView.getWidth()), (int) (fy * a.mapView.getHeight()));
-            a.map.animateCamera(CameraUpdateFactory.zoomBy(zoomDelta, p), 0);
-            a.publishCamera();
+            try {
+                a.pendingZoomDelta = sane(a.pendingZoomDelta + d, -1.0, 1.0, 0.0);
+                a.pendingZoomFx = saneFrac(fx);
+                a.pendingZoomFy = saneFrac(fy);
+                if (a.zoomFlushScheduled) return;
+                a.zoomFlushScheduled = true;
+                a.handler.postDelayed(() -> {
+                    a.zoomFlushScheduled = false;
+                    double delta = a.pendingZoomDelta;
+                    a.pendingZoomDelta = 0.0;
+                    try {
+                        if (a.map == null || a.mapView == null || delta == 0.0) return;
+                        // setZoom(zoom, focal, 0): the gesture
+                        // path's own API — anchor stays fixed,
+                        // duration 0 legal. (animateCamera
+                        // with 0 throws IllegalArgumentException:
+                        // the v0.3.34 zoom crash, bytecode-proven
+                        // in the 13.8.0 AAR. CameraUpdateFactory
+                        // .zoomBy would also recenter on the
+                        // focal point every event.)
+                        android.graphics.PointF p = new android.graphics.PointF(
+                                a.pendingZoomFx * a.mapView.getWidth(),
+                                a.pendingZoomFy * a.mapView.getHeight());
+                        double target = sane(a.map.getZoom() + delta, 3, 19, a.map.getZoom());
+                        a.map.setZoom(target, p, 0);
+                        a.publishCamera();
+                    } catch (Throwable t) {
+                        Log.e(TAG, "zoomBy flush failed", t);
+                    }
+                }, 16);
+            } catch (Throwable t) {
+                Log.e(TAG, "zoomBy failed", t);
+            }
         });
     }
 
     public static void setPins(String json) {
         QuestDropActivity a = staticActivity;
-        if (a == null) return;
+        if (a == null || json == null) return;
         a.handler.post(() -> {
-            a.pinsJson = json;
-            if (a.map == null) return;
-            Style s = a.map.getStyle();
-            if (s == null) return;
-            GeoJsonSource src = s.getSourceAs("qd-pins");
-            if (src != null) src.setGeoJson(json);
-            else a.addPinLayers(s);
+            try {
+                a.pinsJson = json;
+                if (a.map == null) return;
+                Style s = a.map.getStyle();
+                if (s == null) return;
+                GeoJsonSource src = s.getSourceAs("qd-pins");
+                if (src != null) src.setGeoJson(json);
+                else a.addPinLayers(s);
+            } catch (Throwable t) {
+                Log.e(TAG, "setPins failed", t);
+            }
         });
     }
 
     public static double[] unproject(float fx, float fy) {
-        // v0.3.34 fix: Projection must run on the main thread;
-        // called from the Slint thread it returned stale/wrong
-        // coordinates (pins landed far from the tap). Post +
+        // Projection must run on the main thread; post +
         // latch; caller is never the main thread.
         QuestDropActivity a = staticActivity;
-        if (a == null || a.map == null || a.mapView == null) return null;
+        if (a == null || a.map == null || a.mapView == null || mapFailed) return null;
         final double[][] out = new double[1][];
         java.util.concurrent.CountDownLatch latch =
                 new java.util.concurrent.CountDownLatch(1);
         a.handler.post(() -> {
             try {
                 android.graphics.PointF p = new android.graphics.PointF(
-                        fx * a.mapView.getWidth(), fy * a.mapView.getHeight());
+                        saneFrac(fx) * a.mapView.getWidth(),
+                        saneFrac(fy) * a.mapView.getHeight());
                 LatLng ll = a.map.getProjection().fromScreenLocation(p);
-                out[0] = new double[]{ll.getLatitude(), ll.getLongitude()};
+                if (ll != null && Double.isFinite(ll.getLatitude())
+                        && Double.isFinite(ll.getLongitude())) {
+                    out[0] = new double[]{ll.getLatitude(), ll.getLongitude()};
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "unproject failed", t);
             } finally {
@@ -328,16 +505,39 @@ public class QuestDropActivity extends NativeActivity {
         return out[0];
     }
 
-    @Override protected void onStart() { super.onStart(); if (mapView != null) mapView.onStart(); }
-    @Override protected void onResume() { super.onResume(); if (mapView != null) mapView.onResume(); }
-    @Override protected void onPause() { if (mapView != null) mapView.onPause(); super.onPause(); }
-    @Override protected void onStop() { if (mapView != null) mapView.onStop(); super.onStop(); }
+    @Override protected void onStart() {
+        super.onStart();
+        try { if (mapView != null) mapView.onStart(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onStart failed", t); }
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        try { if (mapView != null) mapView.onResume(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onResume failed", t); }
+    }
+    @Override protected void onPause() {
+        try { if (mapView != null) mapView.onPause(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onPause failed", t); }
+        gestureState = 0;
+        super.onPause();
+    }
+    @Override protected void onStop() {
+        try { if (mapView != null) mapView.onStop(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onStop failed", t); }
+        super.onStop();
+    }
     @Override protected void onDestroy() {
-        if (mapView != null) mapView.onDestroy();
+        try { if (mapView != null) mapView.onDestroy(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onDestroy failed", t); }
         staticMapView = null;
         staticActivity = null;
         mapReady = false;
+        gestureState = 0;
         super.onDestroy();
     }
-    @Override public void onLowMemory() { super.onLowMemory(); if (mapView != null) mapView.onLowMemory(); }
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        try { if (mapView != null) mapView.onLowMemory(); }
+        catch (Throwable t) { Log.e(TAG, "mapView.onLowMemory failed", t); }
+    }
 }

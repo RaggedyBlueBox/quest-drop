@@ -419,6 +419,29 @@ impl AndroidWindowAdapter {
                             touch_pos(p.x(), p.y())
                         };
 
+                    // v0.3.35 change 5: raw pointer coords for
+                    // native multi-touch forwarding (MapLibre
+                    // pinch). First two pointers + surface size.
+                    let mt_coords = |motion_event: &MotionEvent<'_>| {
+                        let mut coords = [(0i32, 0f32, 0f32); 2];
+                        for (i, p) in motion_event.pointers().take(2).enumerate() {
+                            coords[i] = (p.pointer_id(), p.x(), p.y());
+                        }
+                        let size = self.size();
+                        (coords, size.width as f32, size.height as f32)
+                    };
+                    let mt_notify = |action: u8,
+                                     motion_event: &MotionEvent<'_>| {
+                        let (coords, w, h) = mt_coords(motion_event);
+                        crate::multitouch_notify(
+                            action,
+                            motion_event.pointers().count(),
+                            motion_event.pointer_index(),
+                            coords,
+                            w,
+                            h,
+                        );
+                    };
                     match motion_event.action() {
                         MotionAction::ButtonPress => {
                             result = self
@@ -447,7 +470,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Down => {
-                            crate::multitouch_notify(0, motion_event.pointers().count());
+                            mt_notify(0, motion_event);
                             let position = position_for_event(motion_event, offset, scale);
                             // v0.3.15 [touch] diagnostic log (Quest Drop):
                             // the ground truth for what Slint receives.
@@ -503,7 +526,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Up => {
-                            crate::multitouch_notify(3, motion_event.pointers().count());
+                            mt_notify(3, motion_event);
                             // v0.3.15 [touch] diagnostic log (see
                             // the Down branch above): the release
                             // is the event the TextInput's Android
@@ -542,6 +565,9 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Move => {
+                            if motion_event.pointers().count() >= 2 {
+                                mt_notify(5, motion_event);
+                            }
                             let position = position_for_event(motion_event, offset, scale);
 
                             let mut lp = self.long_press.borrow_mut();
@@ -591,7 +617,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::PointerDown => {
-                            crate::multitouch_notify(1, motion_event.pointers().count());
+                            mt_notify(1, motion_event);
                             // A second finger means no long-press.
                             self.long_press.take();
                             self.cancel_menu_on_release();
@@ -613,7 +639,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::PointerUp => {
-                            crate::multitouch_notify(2, motion_event.pointers().count());
+                            mt_notify(2, motion_event);
                             let idx = motion_event.pointer_index();
                             if let Some(p) = motion_event.pointers().nth(idx) {
                                 self.window.dispatch_event(WindowEvent::internal(
@@ -639,7 +665,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Cancel | MotionAction::Outside => {
-                            crate::multitouch_notify(4, motion_event.pointers().count());
+                            mt_notify(4, motion_event);
                             // v0.3.15 [touch] diagnostic log (see
                             // the Down branch above): a Cancel
                             // after a Down explains a tap that

@@ -932,7 +932,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.34";
+    in property <string> app-version: "0.3.35";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 

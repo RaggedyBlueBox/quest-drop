@@ -14,7 +14,8 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
     <!-- v0.3.34 MapLibre Vulkan SDK: labels verifiable, upstream default -->
-    <uses-feature android:name="android.hardware.vulkan.version" android:required="true" android:version="0x400003" />
+    <!-- v0.3.35: optional; no Vulkan = CPU vector fallback, never crash-loop -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:required="false" android:version="0x400003" />
 
     <supports-screens
         android:smallScreens="true"

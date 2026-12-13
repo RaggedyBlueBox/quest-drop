@@ -185,8 +185,32 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.34`
+App name: `Quest Drop` · Version: `0.3.35`
 Min SDK 26 · Target SDK 35
+
+## v0.3.35 — zoom crash fix (Dec 13, 2026)
+
+Yaro's real phone crashed specifically while zooming in
+0.3.34 (Ramus passed; it cannot pinch). Root cause,
+bytecode-proven in the MapLibre 13.8.0 AAR:
+`animateCamera(update, 0)` throws
+`IllegalArgumentException: Null duration passed into
+animateCamera`, and the v0.3.34 pinch / one-finger
+zoom-drag path called exactly that per gesture update,
+uncaught on the main thread. Fixes: pinch now forwards
+the real two-pointer MotionEvent sequence (vendored
+backend change 5) to MapLibre's native pinch detector;
+one-finger zoom-drag uses coalesced
+`setZoom(getZoom() + delta, focal, 0)` (anchor fixed,
+duration 0 legal); a Java gesture state machine drops
+inconsistent synthesized event streams; every Java entry
+point is try/catch guarded and camera values are
+clamped/finite-checked in Rust and Java; MapLibre/Vulkan
+init failure reports `mapFailed` and Rust degrades to
+the CPU vector renderer (Vulkan uses-feature now
+optional). One touch, one tap = pin unchanged.
+Needs Yaro's phone: pinch / double-tap-drag zoom no
+longer crashes, photo-smooth feel.
 
 ## v0.3.34 — MapLibre arc (Dec 13, 2026)
 

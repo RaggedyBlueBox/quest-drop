@@ -117,6 +117,9 @@ pub struct SharedState {
     /// move, commit, or toast. One touch, one tap, only.
     pub multi_touch_active: bool,
     pub last_multi_touch_at: Option<std::time::Instant>,
+    /// v0.3.35: a real multi-touch sequence is being
+    /// forwarded to MapLibre's native pinch detector.
+    pub maplibre_multi_forwarding: bool,
     /// Last grid keys applied to layer A / B models, so a pan
     /// commit updates only changed rows instead of rebuilding
     /// the whole 40-image model (v0.3.33 jitter: VecModel
@@ -471,6 +474,7 @@ impl Default for SharedState {
             map_gesture_active: false,
             multi_touch_active: false,
             last_multi_touch_at: None,
+            maplibre_multi_forwarding: false,
             model_keys_a: Vec::new(),
             model_keys_b: Vec::new(),
             last_prefetch_view: None,
@@ -3894,7 +3898,10 @@ pub fn run_ui() {
                 st.pinch_last_zoom = st.zoom;
                 st.pinch_live_scale = 1.0;
                 st.maplibre_last_zoom_scale = 1.0;
-                crate::maplibre::forward_touch(3, 0.5, 0.5);
+                // v0.3.35: do NOT forward CANCEL here — the
+                // real multi-touch sequence is forwarding to
+                // MapLibre's native pinch detector (change 5)
+                // and a cancel would kill it mid-gesture.
                 st.map_gesture_active = true;
                 // A pinch right after a tap is a zoom, not a
                 // pin: poison + undo the tentative drop.
@@ -3917,16 +3924,16 @@ pub fn run_ui() {
         let s = state.clone();
         ui.on_pinch_updated(move |scale, cfx, cfy| {
             if crate::maplibre::active() {
-                let last = {
-                    let mut st = s.lock().unwrap();
-                    let last = st.maplibre_last_zoom_scale;
+                // v0.3.35: native multi-touch forwarding
+                // drives the camera; Slint scale is tracked
+                // only. The old per-update animateCamera
+                // zoomBy flood crashed on a real phone.
+                let mut st = s.lock().unwrap();
+                if scale.is_finite() && scale > 0.0 {
                     st.maplibre_last_zoom_scale = scale;
                     st.pinch_live_scale = scale;
-                    last
-                };
-                if last > 0.0 && scale > 0.0 {
-                    crate::maplibre::zoom_by((scale / last).log2() as f64, cfx.clamp(0.0, 1.0), cfy.clamp(0.0, 1.0));
                 }
+                let _ = (cfx, cfy);
                 return;
             }
             let clamped = {
@@ -3964,7 +3971,6 @@ pub fn run_ui() {
                 let mut st = s.lock().unwrap();
                 st.zoom = target;
                 st.maplibre_last_zoom_scale = 1.0;
-                crate::maplibre::forward_touch(3, 0.5, 0.5);
             } else {
                 animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
             }
@@ -4528,24 +4534,74 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         i_slint_backend_android_activity::set_multitouch_hook(Box::new(
-            move |action: u8, pointers: usize| {
-                let restored_label = {
+            move |action: u8,
+                  pointers: usize,
+                  action_index: usize,
+                  coords: [(i32, f32, f32); 2],
+                  surface_w: f32,
+                  surface_h: f32| {
+                // v0.3.35: forward the REAL multi-touch
+                // sequence to MapLibre's native pinch
+                // detector (change 5). The v0.3.34 pinch
+                // path flooded animateCamera(zoomBy, 0) per
+                // Slint scale update and crashed on Yaro's
+                // phone while zooming. Only sequences whose
+                // first finger landed on the map forward;
+                // Java sanitizes the event stream further.
+                let frac = |v: f32, total: f32| -> f32 {
+                    if v.is_finite() && total.is_finite() && total > 0.0 {
+                        (v / total).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    }
+                };
+                let (fx0, fy0) = (frac(coords[0].1, surface_w), frac(coords[0].2, surface_h));
+                let (fx1, fy1) = (frac(coords[1].1, surface_w), frac(coords[1].2, surface_h));
+                let idx = action_index.min(1) as i32;
+                let (restored_label, forward) = {
                     let mut st = s.lock().unwrap();
-                    match action {
-                        // Additional finger down, or any event
-                        // reporting 2+ pointers: pinch truth.
-                        1 => poison_pin_for_multitouch(&mut st),
-                        _ if pointers >= 2 => poison_pin_for_multitouch(&mut st),
-                        // One of several lifts: still multi
-                        // until the last finger is up.
+                    let mut forward: Option<(i32, i32, i32)> = None;
+                    let label = match action {
+                        // Additional finger down: pinch truth.
+                        1 => {
+                            if crate::maplibre::active()
+                                && (st.map_gesture_active || st.maplibre_multi_forwarding)
+                            {
+                                st.maplibre_multi_forwarding = true;
+                                forward = Some((5, idx, pointers.min(2) as i32));
+                            }
+                            poison_pin_for_multitouch(&mut st)
+                        }
+                        // Move with 2+ pointers.
+                        5 => {
+                            if st.maplibre_multi_forwarding {
+                                forward = Some((2, 0, pointers.min(2) as i32));
+                            }
+                            if pointers >= 2 {
+                                poison_pin_for_multitouch(&mut st)
+                            } else {
+                                None
+                            }
+                        }
+                        // One of several lifts.
                         2 => {
+                            if st.maplibre_multi_forwarding {
+                                forward = Some((6, idx, pointers.min(2) as i32));
+                            }
                             st.last_multi_touch_at =
                                 Some(std::time::Instant::now());
                             None
                         }
-                        // Last finger up / cancel: multi ends,
-                        // suppression window starts now.
+                        // Last finger up / cancel.
                         3 | 4 => {
+                            if st.maplibre_multi_forwarding {
+                                forward = Some((
+                                    if action == 3 { 1 } else { 3 },
+                                    0,
+                                    1,
+                                ));
+                                st.maplibre_multi_forwarding = false;
+                            }
                             if st.multi_touch_active {
                                 st.last_multi_touch_at =
                                     Some(std::time::Instant::now());
@@ -4556,10 +4612,17 @@ pub fn run_ui() {
                         // Fresh first finger: single touch.
                         _ => {
                             st.multi_touch_active = false;
+                            st.maplibre_multi_forwarding = false;
                             None
                         }
-                    }
+                    };
+                    (label, forward)
                 };
+                if let Some((masked, aidx, count)) = forward {
+                    crate::maplibre::forward_multi_touch(
+                        masked, aidx, fx0, fy0, fx1, fy1, count,
+                    );
+                }
                 if let Some(label) = restored_label {
                     let w2 = w.clone();
                     let s2 = s.clone();
@@ -4661,6 +4724,18 @@ pub fn run_ui() {
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(250),
             move || {
+                // v0.3.35: MapLibre init/style failure on a
+                // real device degrades to the CPU vector
+                // renderer instead of a blank/crash loop.
+                if crate::maplibre::active() && crate::maplibre::check_failed() {
+                    crate::maplibre::disable();
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_maplibre_active(false);
+                        ui.set_toast("Map engine unavailable. Using the built-in map.".into());
+                    }
+                    refresh_tiles(w.clone(), s.clone());
+                    return;
+                }
                 let Some((lat, lon, zoom)) = crate::maplibre::camera() else {
                     return;
                 };

@@ -96,12 +96,31 @@ pub(crate) fn back_fallback_handled() -> bool {
 // 4 = Cancel. The second argument is the pointer count in
 // the MotionEvent (for PointerUp it still includes the
 // lifting pointer).
+//
+// v0.3.35 (change 5): the hook also carries the first two
+// pointers' raw surface coordinates, the action pointer
+// index, and the surface size, so the app can forward REAL
+// multi-touch MotionEvents to the MapLibre MapView and let
+// its native pinch detector drive the camera. The previous
+// pinch path (Slint scale -> per-event animateCamera
+// zoomBy flood) crashed on Yaro's real phone while zooming;
+// native detectors are the designed path. Move events with
+// 2+ pointers are notified too (action 5).
+pub type MultitouchHook = dyn Fn(
+        u8,                  // action code (above; 5 = Move)
+        usize,               // pointer count
+        usize,               // action pointer index
+        [(i32, f32, f32); 2], // (id, raw x, raw y) first two
+        f32,                 // surface width px
+        f32,                 // surface height px
+    ) + Send
+    + Sync;
 pub static MULTITOUCH_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Box<dyn Fn(u8, usize) + Send + Sync>>>,
+    std::sync::Mutex<Option<Box<MultitouchHook>>>,
 > = std::sync::OnceLock::new();
 
 /// Register the multi-touch hook. Called once by the app.
-pub fn set_multitouch_hook(f: Box<dyn Fn(u8, usize) + Send + Sync>) {
+pub fn set_multitouch_hook(f: Box<MultitouchHook>) {
     let slot = MULTITOUCH_HOOK.get_or_init(|| std::sync::Mutex::new(None));
     *slot.lock().unwrap() = Some(f);
 }
@@ -109,10 +128,17 @@ pub fn set_multitouch_hook(f: Box<dyn Fn(u8, usize) + Send + Sync>) {
 /// Notify the registered hook, if any. Called by the backend
 /// BEFORE dispatching the touch to Slint, so the app's state
 /// is already poisoned when any release is judged.
-pub(crate) fn multitouch_notify(action: u8, pointers: usize) {
+pub(crate) fn multitouch_notify(
+    action: u8,
+    pointers: usize,
+    action_index: usize,
+    coords: [(i32, f32, f32); 2],
+    surface_w: f32,
+    surface_h: f32,
+) {
     if let Some(slot) = MULTITOUCH_HOOK.get() {
         if let Some(f) = slot.lock().unwrap().as_ref() {
-            f(action, pointers);
+            f(action, pointers, action_index, coords, surface_w, surface_h);
         }
     }
 }
