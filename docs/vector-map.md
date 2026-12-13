@@ -68,8 +68,13 @@ round first.
   LRU in memory. No bulk download, no prefetch of unviewed
   areas beyond the existing one-ring/zoom±1 warm-up.
 - Rendering: each display cell renders at 512 px with a
-  half-cell margin canvas, cropped — labels crossing cell
-  edges stay seamless. Style sizes are in logical px scaled by
+  full-cell margin canvas (v0.3.30; half a cell clipped
+  names at seams on the Ramus 0.3.29 test), cropped, from
+  the merged 3x3 source tiles around the cell so edge
+  labels see identical data on both sides. Label ranking is
+  deterministic by global position and same-name dedupe is
+  local (0.6 cell widths), so neighbours agree on every
+  seam-crossing name. Style sizes are in logical px scaled by
   px-per-logical, so labels are native size at every density,
   never bitmap-scaled. Road hierarchy with glow/casing/fill,
   minor roads first; water with coastline edge; buildings from

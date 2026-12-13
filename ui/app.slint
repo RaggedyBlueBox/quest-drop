@@ -883,7 +883,17 @@ component SectionLabel inherits Text {
 
 export component AppWindow inherits Window {
     title: "Quest Drop";
-    background: Theme.bg;
+    // v0.3.30: on the creator screen the window background
+    // follows the map theme. The Android backend picks dark
+    // or light status-bar icons from this colour's luma
+    // (vendored adapter update_window_properties), so day
+    // mode gets a light background + dark clock/icons and
+    // night keeps the dark background + white clock. Before,
+    // the background was always dark, the clock was always
+    // white, and the status-bar scrim had to stay a solid
+    // black band — a dark seam across the day map (Ramus
+    // 0.3.29). Off the creator screen the dark theme stays.
+    background: root.screen == 2 && !root.map-night ? #ffd5e2 : Theme.bg;
     default-font-family: "Inter";
     default-font-size: 16px;
     default-font-weight: 400;
@@ -910,7 +920,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.29";
+    in property <string> app-version: "0.3.30";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1004,7 +1014,6 @@ export component AppWindow inherits Window {
     // when the map, the sheet dead space, or the handle is tapped.
     in-out property <int> last-focus-field: -1;
     in-out property <string> share-link: "";
-    in-out property <string> share-code: "";
     // v0.3.23: estimated pixel widths of the link/code at 16px
     // Inter (~9.5px/char, set from Rust wherever share-link /
     // share-code are set), so the LinkField's TextInput is wide
@@ -1014,10 +1023,8 @@ export component AppWindow inherits Window {
     // count (Rust: ceil(chars / 42)), so the whole link is
     // visible at once with no scroll gesture at all.
     in-out property <length> share-link-width: 200px;
-    in-out property <length> share-code-width: 200px;
     in-out property <int> share-link-lines: 1;
     in-out property <string> room-banner: "";
-    in-out property <string> rejoin-code: "";
     in-out property <string> rejoin-link: "";
     in-out property <int> selected-preset: -1;
     in-out property <int> sent-count: 0;
@@ -1340,6 +1347,11 @@ export component AppWindow inherits Window {
     callback map-pointer-down(float, float, float, float);
     callback map-gesture-moved(float, float);
     callback map-gesture-cancel();
+    // v0.3.30: every non-tap map release (pan/fling/invalid)
+    // reports here so Rust clears the recorded press. Without
+    // it a pan's press stayed recorded and the next tap
+    // poisoned itself as a phantom second finger.
+    callback map-pointer-up(float, float);
     // v0.3.12: BACK is one decision, made here, not in two
     // places. The creator FocusScope's capture-key-pressed calls
     // this when something has focus; the native Android fallback
@@ -1382,13 +1394,17 @@ export component AppWindow inherits Window {
     callback retry-tiles();
     callback share-quest();
     callback delete-quest(string);
+    // v0.3.30 last-pin delete confirmation (see popup below).
+    callback request-delete-quest(string);
+    in-out property <bool> confirm-delete-last: false;
+    in-out property <string> pending-delete-id: "";
     callback toggle-done(string);
     callback copy-link(string);
-    // v0.3.23: copy the pairing code to the real clipboard
-    // (see bridge.rs on_copy_code) — the old code had no code
-    // copy at all, and copy-link copied nothing.
-    callback copy-code();
-    callback open-code(string);
+    // v0.3.30: pairing-code UI removed (Yaro, Dec 12, 2026):
+    // a DROP- code only ever reopened a room saved on the
+    // same device, which sessions history now does better.
+    // The code survives only as the internal storage key;
+    // old links still open, sessions resume, link invites.
     callback open-link(string);
     // v0.3.28 sessions history + start new session (menu).
     callback open-history();
@@ -1428,9 +1444,8 @@ export component AppWindow inherits Window {
             // on the collapsed map exits normally.
             return false;
         } else if (root.screen == 1) {
-            // Clear the rejoin fields on LEAVING (both ends
-            // covered), then back to the map.
-            root.rejoin-code = "";
+            // Clear the link field on LEAVING, then back to
+            // the map.
             root.rejoin-link = "";
             root.screen = 2;
             return true;
@@ -1521,80 +1536,52 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: 20px;
                 spacing: 14px;
+                // v0.3.30: OPEN A LINK. The pairing-code entry
+                // that used to live here is gone (Yaro, Dec 12,
+                // 2026): a DROP- code only ever reopened a room
+                // already saved on this device — it could never
+                // join a room from another phone, because the
+                // live link's 256-bit key cannot fit in a short
+                // code without weakening the encryption.
+                // Sessions HISTORY is the way back into your
+                // rooms; this screen is only the invite
+                // fallback for a link that will not tap open.
                 Text {
-                    text: "COMING BACK";
+                    text: "OPEN A LINK";
                     color: Theme.text;
                     font-size: 22px;
                     font-weight: 800;
                 }
                 Text {
-                    text: "Enter the pairing code from your share panel to reopen a room.";
+                    text: "Paste a quest link your partner sent you. Your own rooms live in the three-dots menu under HISTORY.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                SectionLabel { text: "PAIRING CODE"; }
-                Field {
-                    placeholder: "DROP-XXXX-XXXX-XXXX";
-                    value <=> root.rejoin-code;
-                    // v0.3.18: select-all on focus — a second
-                    // attempt types over the old code instead of
-                    // inserting at a mid-text cursor (see
-                    // Field.select-all-on-focus).
-                    select-all-on-focus: true;
-                    // v0.3.7: Enter / Done on the keyboard opens
-                    // the room directly — a path that never
-                    // depends on a button tap landing after the
-                    // keyboard hides.
-                    accepted => { root.open-code(root.rejoin-code); }
-                }
-                QButton {
-                    label: "OPEN ROOM";
-                    primary: true;
-                    enabled: root.rejoin-code != "";
-                    // v0.3.7: `pressed`, not `clicked` — the
-                    // 0.3.6 Ramus test needed three taps here,
-                    // because the first tap hides the keyboard,
-                    // the window grows, the ScrollView re-layouts,
-                    // and the button has moved by release time.
-                    // Press fires before any of that can move it.
-                    pressed => { root.open-code(root.rejoin-code); }
-                }
-                Text {
-                    text: "or open a share link";
-                    color: Theme.muted;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                }
-                SectionLabel { text: "SHARE LINK"; }
+                SectionLabel { text: "QUEST LINK"; }
                 Field {
                     placeholder: "https://raggedybluebox.github.io/quest-drop/#...";
                     value <=> root.rejoin-link;
-                    // v0.3.18: select-all on focus, same as the
-                    // code field above.
+                    // Select-all on focus — a second attempt
+                    // types over the old link instead of
+                    // inserting at a mid-text cursor.
                     select-all-on-focus: true;
-                    // v0.3.7: Enter / Done opens the link (same
-                    // keyboard-path reasoning as the code field).
+                    // Enter / Done opens the link directly.
                     accepted => { root.open-link(root.rejoin-link); }
                 }
                 QButton {
                     label: "OPEN LINK";
-                    primary: false;
+                    primary: true;
                     enabled: root.rejoin-link != "";
-                    // v0.3.7: `pressed`, not `clicked` — same
-                    // keyboard-hide layout-shift hazard as OPEN
-                    // ROOM (see above).
+                    // `pressed`, not `clicked` — the keyboard-
+                    // hide layout shift can move the button
+                    // before release; press fires first.
                     pressed => { root.open-link(root.rejoin-link); }
                 }
                 QButton {
                     label: "< Back";
                     primary: false;
                     clicked => { root.back-to-start(); }
-                }
-                Text {
-                    text: "A code looks like DROP-AAAA-AAAA-AAAA.";
-                    color: Theme.muted;
-                    font-size: 13px;
                 }
                 // v0.3.1: 48px nav-bar safe area, same as start.
                 Rectangle { height: 48px; }
@@ -2028,7 +2015,23 @@ export component AppWindow inherits Window {
                                         root.map-pan-offset-x = 0px;
                                         root.map-pan-offset-y = 0px;
                                         root.pan-released();
+                                        // v0.3.30: report the pan
+                                        // release so Rust clears
+                                        // the press (see callback).
+                                        root.map-pointer-up(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                    } else {
+                                        // Travel past the tap
+                                        // threshold with no drag
+                                        // (coalesced moves) or a
+                                        // long press: still a
+                                        // release Rust must see.
+                                        root.map-pointer-up(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
                                     }
+                                } else {
+                                    // Invalid/pinch/second-finger
+                                    // release: clear any press
+                                    // Rust still holds.
+                                    root.map-pointer-up(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
                                 }
                                 // Release with no press on the map
                                 // (sheet/header release-through)
@@ -2898,7 +2901,7 @@ export component AppWindow inherits Window {
                                         ActionButton {
                                             label: "Delete";
                                             btn-width: 80px;
-                                            pressed => { root.delete-quest(q.id); }
+                                            pressed => { root.request-delete-quest(q.id); }
                                         }
                                     }
                                 }
@@ -2954,18 +2957,8 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
-                                    SectionLabel { text: "PAIRING CODE"; }
-                                    LinkField {
-                                        text: root.share-code;
-                                        text-width: root.share-code-width;
-                                    }
-                                    ActionButton {
-                                        label: "Copy code";
-                                        btn-width: 120px;
-                                        pressed => { root.copy-code(); }
-                                    }
                                     Text {
-                                        text: "Save this code - it reopens the room on this device.";
+                                        text: "Your sessions live in the three-dots menu under HISTORY - resume this room there any time.";
                                         color: Theme.muted;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -3270,7 +3263,7 @@ export component AppWindow inherits Window {
                             y: 0px;
                             width: parent.width - 28px;
                             height: parent.height;
-                            text: "COMING BACK";
+                            text: "OPEN A LINK";
                             color: Theme.text;
                             font-size: 15px;
                             font-weight: 700;
@@ -3444,12 +3437,19 @@ export component AppWindow inherits Window {
             // TouchArea, so map taps at the top of the screen
             // still reach the map TouchArea underneath it. On
             // wide screens it stops at the side panel's edge.
+            // v0.3.30: the band follows the map theme — near-
+            // black at night (white clock), pale pink-white
+            // in day (dark clock, via the window background
+            // above) — so it blends with the map instead of
+            // cutting a dark seam across day mode. 90% alpha
+            // either way keeps the clock readable over any
+            // tile colour underneath.
             Rectangle {
                 x: 0px;
                 y: 0px;
                 width: root.wide ? parent.width - 440px : parent.width;
                 height: max(32px, root.safe-area-insets.top);
-                background: #000000E6;
+                background: root.map-night ? #000000E6 : #fff0f6E6;
             }
     }
     // Toast overlay at the top (v0.3.0): it used to sit at the
@@ -3472,10 +3472,19 @@ export component AppWindow inherits Window {
     // y104 would overlap the pill on a tall-status-bar device
     // (pill at y~81..133 on Ramus). On desktop the pill is
     // still at y32, so the toast is still at y104 there.
+    // v0.3.30: with the sheet expanded the toast used to sit
+    // at pill-y + 72, squarely over the sheet header and
+    // "< Leave room" (Ramus 0.3.29). Expanded (phone) it now
+    // sits just BELOW that header (header ends 60px into the
+    // sheet), over the scroll content's top rows for its 6
+    // seconds; collapsed it stays below the search pill;
+    // wide-expanded it stays over the map, clear of the side
+    // panel header. It has no TouchArea, so taps pass through
+    // either way — this is about not hiding the header.
     if root.toast != "": Rectangle {
         x: 16px;
-        y: root.screen == 2 ? root.pill-y + 72px : 140px;
-        width: parent.width - 32px;
+        y: root.screen != 2 ? 140px : (root.sheet-expanded && !root.wide ? root.sheet-base-y + 68px : root.pill-y + 72px);
+        width: root.wide && root.sheet-expanded ? parent.width - 440px - 32px : parent.width - 32px;
         height: 64px;
         border-radius: 16px;
         background: #222838;
@@ -3491,6 +3500,71 @@ export component AppWindow inherits Window {
             font-size: 14px;
             wrap: word-wrap;
             vertical-alignment: center;
+        }
+    }
+    // ---- v0.3.30 last-pin delete confirmation ----
+    // Deleting the last pin expires the session and its live
+    // link (the server room is deleted, history drops it), so
+    // it asks first. Cancel keeps pin/session/link untouched;
+    // Delete runs the existing reset. Non-last deletes never
+    // see this. The dim layer eats taps so nothing underneath
+    // (map, sheet, Leave room) can fire while it is up.
+    if root.confirm-delete-last: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000B3;
+        TouchArea { width: parent.width; height: parent.height; }
+        Rectangle {
+            x: 32px;
+            y: parent.height / 2 - 130px;
+            width: parent.width - 64px;
+            height: 248px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: "Delete this last pin?";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "This session and its link will expire. You'll need to make a new one.";
+                    color: Theme.muted;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    QButton {
+                        label: "Cancel";
+                        primary: false;
+                        horizontal-stretch: 1;
+                        pressed => {
+                            root.confirm-delete-last = false;
+                            root.pending-delete-id = "";
+                        }
+                    }
+                    QButton {
+                        label: "Delete";
+                        primary: true;
+                        horizontal-stretch: 1;
+                        pressed => {
+                            root.confirm-delete-last = false;
+                            root.delete-quest(root.pending-delete-id);
+                            root.pending-delete-id = "";
+                        }
+                    }
+                }
+            }
         }
     }
     }

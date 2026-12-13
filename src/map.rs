@@ -18,7 +18,7 @@
 use serde::Deserialize;
 
 /// Required Nominatim User-Agent. Identifies the app and its author.
-pub const USER_AGENT: &str = "QuestDrop/0.3.29 (RaggedyBlueBox)";
+pub const USER_AGENT: &str = "QuestDrop/0.3.30 (RaggedyBlueBox)";
 
 /// Top search bar geometry, in Slint logical px (phone layout).
 /// v0.3.10: the 0.3.9 fix for the dead top edge did NOT land
@@ -610,9 +610,24 @@ pub enum GestureOutcome {
 /// map — Ramus 0.3.26 stray pin); (4) no duration limit, so a
 /// long press dropped a pin; (5) pinch state was never consulted
 /// on release. Every one of those now ends in Ignored/Pan.
+///
+/// v0.3.30 root cause of "occasional tap after a pan drops no
+/// pin, retry works" (0.3.28 Ramus note): a pan's release
+/// never reached this classifier — the Slint side only called
+/// drop-pin-at for taps, so `up` was never called for a pan
+/// and `press` stayed Some. The NEXT tap's down then looked
+/// like a second finger, poisoned itself, and dropped
+/// nothing; the retry worked because the poisoned tap had
+/// cleared the stale press. Fixes: the Slint side now reports
+/// EVERY map release (map-pointer-up) so press always clears,
+/// and a press older than STALE_PRESS_MS is treated as a lost
+/// release, not a second finger, as a belt-and-braces guard.
+pub const STALE_PRESS_MS: u128 = 2000;
+
 #[derive(Debug, Clone, Default)]
 pub struct MapGesture {
     press: Option<(f64, f64)>,
+    press_started: Option<std::time::Instant>,
     max_move_px: f64,
     invalid: bool,
     pinch_active: bool,
@@ -625,12 +640,29 @@ impl MapGesture {
     /// a down during a pinch is part of the pinch — both poison
     /// the gesture so its release can never drop a pin.
     pub fn down(&mut self, x: f64, y: f64) -> bool {
+        // A press still recorded after STALE_PRESS_MS is a lost
+        // release (v0.3.30), not a finger still on the glass:
+        // forget it so this fresh tap is judged on its own.
+        // A genuine second finger arrives while the first is
+        // held, well inside the window, and still poisons.
+        if self.press.is_some()
+            && self
+                .press_started
+                .map(|t| t.elapsed().as_millis() > STALE_PRESS_MS)
+                .unwrap_or(true)
+        {
+            self.press = None;
+            self.press_started = None;
+            self.invalid = false;
+        }
         if self.pinch_active || self.press.is_some() {
             self.invalid = true;
             self.press = None;
+            self.press_started = None;
             return false;
         }
         self.press = Some((x, y));
+        self.press_started = Some(std::time::Instant::now());
         self.max_move_px = 0.0;
         self.invalid = false;
         true
@@ -655,6 +687,7 @@ impl MapGesture {
         self.pinch_active = true;
         self.invalid = true;
         self.press = None;
+        self.press_started = None;
     }
 
     /// The pinch ended. The gesture stays poisoned until the
@@ -664,11 +697,13 @@ impl MapGesture {
         self.pinch_active = false;
         self.invalid = true;
         self.press = None;
+        self.press_started = None;
     }
 
     /// The system cancelled the touch: nothing happens.
     pub fn cancel(&mut self) {
         self.press = None;
+        self.press_started = None;
         self.invalid = true;
     }
 
@@ -677,6 +712,7 @@ impl MapGesture {
     /// events can hide a flick until the release itself).
     pub fn up(&mut self, x: f64, y: f64, duration_ms: u128) -> GestureOutcome {
         let press = self.press.take();
+        self.press_started = None;
         if self.invalid || self.pinch_active {
             return GestureOutcome::Ignored;
         }
@@ -1025,6 +1061,30 @@ mod tests {
         g.down(240.0, 450.0);
         g.cancel();
         assert_eq!(g.up(240.0, 450.0, 100), GestureOutcome::Ignored);
+    }
+
+    #[test]
+    fn gesture_tap_after_pan_still_drops_pin() {
+        // v0.3.30 regression: pan, release reported (the Slint
+        // map-pointer-up path), then a clean tap must drop.
+        // Before the fix the pan release never reached the
+        // classifier, the tap's down read as a second finger,
+        // and only the retry worked.
+        let mut g = MapGesture::default();
+        assert!(g.down(240.0, 450.0));
+        assert!(g.moved(240.0, 320.0));
+        assert_eq!(g.up(240.0, 320.0, 250), GestureOutcome::Pan);
+        assert!(g.down(200.0, 500.0), "tap after pan is a fresh press");
+        assert_eq!(g.up(200.0, 500.0, 110), GestureOutcome::CleanTap);
+        // Lost release: press recorded long ago, no up ever
+        // arrived. The next tap is fresh, not a second finger.
+        let mut g = MapGesture::default();
+        assert!(g.down(240.0, 450.0));
+        g.moved(240.0, 320.0);
+        g.press_started =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(3000));
+        assert!(g.down(200.0, 500.0), "stale press must not poison a fresh tap");
+        assert_eq!(g.up(200.0, 500.0, 110), GestureOutcome::CleanTap);
     }
 
     #[test]

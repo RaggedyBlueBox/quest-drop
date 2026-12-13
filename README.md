@@ -31,8 +31,9 @@ original code, CSS, images, or assets were fetched or copied.
 
 - **Straight into the map** (v0.3.25) — no start screen. Launch
   lands on the full-screen map with the search pill, a three-dots
-  menu beside it (holding `COMING BACK`, the credit, and the
-  version), and the collapsed bottom sheet.
+  menu beside it (holding `OPEN A LINK`, `HISTORY`,
+  `START A NEW SESSION`, the day/night map toggle, the credit,
+  and the version), and the collapsed bottom sheet.
 - **Quest creator** — your name (avatar = first initial on a pink
   square), partner's name, optional profile photo (picked on-device,
   path stored locally, never uploaded), quest title, quest details,
@@ -85,20 +86,31 @@ original code, CSS, images, or assets were fetched or copied.
   partner." After sharing, the quest title clears; names, details,
   type, and reward stay.
 
-## Sharing and pairing codes
+## Sharing, sessions, and links
 
-- On share, a room is created with a pairing code like
-  `DROP-AAAA-AAAA-AAAA` (`DROP-` + 3 groups of 4 uppercase
-  letters/digits; I, O, 0, 1 are left out so codes survive being
-  read aloud). This is Quest Drop's own format (v0.2.2) — it is
-  deliberately NOT the website's `QD-` shape, and it is not
-  cross-compatible with the website: website codes do not open
-  here. The share panel shows the **quest link** and the
-  **pairing code**.
-- **Rejoin** (`COMING BACK`): enter the pairing code, or paste a
-  share link. Rejoining restores the room banner
-  ("Sender&Partner · Room loaded"), both names, and the sent quests;
-  the form resets to defaults on reopen.
+- **Sessions are the way back into a room** (v0.3.28, pairing
+  codes removed v0.3.30): the three-dots menu's `HISTORY` lists
+  every saved session like AI chat history — tap one to resume
+  it with its pins, names, and quests; `START A NEW SESSION`
+  begins fresh without destroying the rest. Removing every pin
+  deletes that session and expires its link (deleting the last
+  pin asks first, v0.3.30).
+- **The live link is the invite** (v0.3.28): your partner opens
+  the link, sees all the quests and pins, and both of you can
+  add pins under the same link; it updates for both people.
+  The link carries an unguessable room id plus a 256-bit
+  decryption key in its fragment; the sync server stores only
+  ciphertext. `OPEN A LINK` in the menu pastes a link that
+  would not tap open. Old snapshot links still open too.
+- **Pairing codes are gone** (v0.3.30). The old
+  `DROP-AAAA-AAAA-AAAA` code never paired anything: entering it
+  only reopened a room already saved on the same device. It
+  could not join a room from another phone — 12 characters is
+  60 bits, and the live link's key cannot fit in a short code
+  without weakening the encryption. The code survives only as
+  the internal storage key naming a room's local files, so
+  existing sessions keep working. Website `QD-` codes remain
+  rejected.
 - **The link-bug fix:** the original web app's direct link was
   buggy and opened with "Invalid link." Quest Drop fixes this
   deliberately — a share link embeds the whole room payload as
@@ -124,13 +136,12 @@ original code, CSS, images, or assets were fetched or copied.
 ## No server, no account (v0.1.1 — deliberate)
 
 Rooms persist as local JSON on the device, one file per room,
-keyed by pairing code (`quest-drop-data/room-DROP-....json`, or
-`$QUEST_DROP_DATA_DIR` when set). See `src/storage.rs`. That means:
-
-- A pairing code only reopens a room **on the device that saved
-  it** in v0.1. A share link, by contrast, carries the room with it
-  and works on any device.
-- Server sync is a future option, not a v0.1.1 dependency.
+keyed by an internal code (`quest-drop-data/room-DROP-....json`,
+or `$QUEST_DROP_DATA_DIR` when set). See `src/storage.rs`.
+Sessions history resumes them on this device; a share/live
+link carries the room to your partner's device. (Live-link
+sync arrived in v0.3.28 — end-to-end encrypted, ciphertext
+only on the server.)
 
 ## Foldables and tablets
 
@@ -174,8 +185,48 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.29`
+App name: `Quest Drop` · Version: `0.3.30`
 Min SDK 26 · Target SDK 35
+
+## v0.3.30 — polish, pairing codes removed, last-pin confirmation (Dec 12, 2026)
+
+Ramus 0.3.29 cosmetics, fixed: (1) day mode's status-bar strip
+no longer cuts a dark seam across the map — the scrim follows
+the map theme and the window background follows it too, so
+Android picks a dark clock in day and a white clock at night;
+(2) street names no longer clip at cell seams — the render
+margin is a full cell (was half), neighbouring source tiles
+are merged so edge labels see the same data on both sides,
+label ranking is deterministic by global position, and
+same-name dedupe is local instead of consuming the name for a
+copy in the margin (regression-tested with a seam-crossing
+label); (3) search text and suggestions clear on resume,
+start-new, delete-last reset, and leave; (4) the collapsed
+sheet refreshes from the resumed session (newest pin's
+address, clean draft title/details) and follows live sync;
+(5) the toast sits below the sheet header when expanded
+instead of covering it and "< Leave room"; (6) tap-after-pan
+root-caused — a pan's release never reached the gesture
+classifier, so the next tap poisoned itself as a phantom
+second finger and only the retry dropped a pin. Every map
+release is now reported, with a stale-press guard behind it
+(regression-tested).
+
+Pairing codes removed (Yaro, Dec 12, 2026): they only ever
+reopened a room saved on the same device and could never join
+a live room from another phone without weakening the
+encryption, so `COMING BACK` and the code display/copy are
+gone. Sessions `HISTORY` resumes rooms, the live link invites
+your partner (who sees all quests and can add pins), and
+`OPEN A LINK` pastes a link that will not tap open. Old links
+still open; the `DROP-` code remains only as the internal
+storage key so existing sessions keep working.
+
+Deleting the last pin now asks first — "Delete this last pin?
+This session and its link will expire. You'll need to make a
+new one." Cancel keeps everything untouched; Delete runs the
+existing reset (server room deleted, session leaves history).
+Non-last deletes never prompt.
 
 ## v0.3.29 — straight vector map, day + night (Dec 12, 2026)
 

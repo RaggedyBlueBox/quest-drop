@@ -32,7 +32,7 @@ use crate::map::{
 };
 use crate::models::{missing_field_message, missing_fields, validate_quest, Mission, QuestType, Reward, Room};
 use crate::presets::preset_form_values;
-use crate::room::{create_room, rejoin_code};
+use crate::room::create_room;
 use crate::share::{decode_share_link, encode_share_link};
 use crate::storage::{default_data_dir, delete_room, list_sessions, load_room, save_room};
 use crate::tiles::{
@@ -732,6 +732,15 @@ pub enum DeleteOutcome {
     NotFound,
 }
 
+/// True when deleting quest `id` would remove the room's
+/// LAST pin (v0.3.30): that delete expires the session and
+/// its live link, so the UI asks first. Non-last deletes and
+/// pin-less quests never prompt. Pure, unit-tested.
+pub fn is_last_pin_delete(room: &Room, id: &str) -> bool {
+    let pinned: Vec<&Mission> = room.missions.iter().filter(|m| m.has_pin()).collect();
+    pinned.len() == 1 && pinned[0].id == id
+}
+
 /// Delete a quest from the room in state, applying Yaro's
 /// lifecycle: the room/link identity persists while at least
 /// one pin exists; removing every single pin resets it.
@@ -782,7 +791,16 @@ pub fn delete_quest_from_state(state: &mut SharedState, id: &str) -> DeleteOutco
 /// label — a pinned quest with no label still clears a stale
 /// label, it just shows nothing).
 pub fn restore_room_pin_state(state: &mut SharedState, room: &Room) -> Option<String> {
-    if let Some(m) = room.missions.iter().find(|m| m.lat.is_some() && m.lon.is_some()) {
+    // v0.3.30: the MOST RECENT pinned quest, matching delete
+    // and live-sync ("draft pin follows the newest pin"). The
+    // first-quest restore left the collapsed sheet showing an
+    // old address after resuming a multi-pin session.
+    if let Some(m) = room
+        .missions
+        .iter()
+        .rev()
+        .find(|m| m.lat.is_some() && m.lon.is_some())
+    {
         let (lat, lon) = (m.lat.unwrap(), m.lon.unwrap());
         state.centre_lat = lat;
         state.centre_lon = lon;
@@ -2038,15 +2056,34 @@ fn current_link(room: &Room, live: &Option<LiveState>) -> String {
     }
 }
 
-/// Share panel: whole link + code, measured for the wrapped
+/// Share panel: the whole link, measured for the wrapped
 /// LinkFields (~9.5px per char, ~42 chars per line).
 fn set_share_panel(ui: &AppWindow, room: &Room, live: &Option<LiveState>) {
     let link = current_link(room, live);
     ui.set_share_link(link.clone().into());
     ui.set_share_link_width((link.chars().count() as f32 * 9.5).max(200.0));
     ui.set_share_link_lines(((link.chars().count() + 41) / 42) as i32);
-    ui.set_share_code(room.code.clone().into());
-    ui.set_share_code_width((room.code.chars().count() as f32 * 9.5).max(200.0));
+    // v0.3.30: no pairing-code display — the DROP- code is an
+    // internal storage key only (see room.rs); sessions resume
+    // rooms and the live link invites the partner.
+}
+
+/// Clear the top search pill and its suggestions (v0.3.30).
+/// Ramus 0.3.29: search text persisted into a new session and
+/// after delete-reset, and stale suggestions could pin a
+/// place from the previous session. Every session switch
+/// (resume, start-new, delete-last reset, leave) clears it;
+/// the suggestion cache key goes too, so retyping the same
+/// query fetches fresh instead of matching the stale guard.
+fn clear_search(ui: &AppWindow, state: &Arc<Mutex<SharedState>>) {
+    ui.set_location_query("".into());
+    ui.set_show_suggestions(false);
+    ui.set_search_suggestions(ModelRc::new(VecModel::from(
+        Vec::<slint::SharedString>::new(),
+    )));
+    let mut st = state.lock().unwrap();
+    st.suggestions.clear();
+    st.last_suggestion_query.clear();
 }
 
 /// Load a room into the UI and land on the map (v0.3.25: the
@@ -2072,6 +2109,18 @@ fn load_room_into_ui(
     ui.set_room_banner(loaded.banner().into());
     set_sent_quests(&ui, &Some(loaded.clone()));
     set_share_panel(&ui, &loaded, &live);
+    // v0.3.30: a resumed session starts with a clean draft —
+    // the collapsed sheet showed the PREVIOUS session's quest
+    // title/details and the search pill kept its old text
+    // (Ramus 0.3.29). Names, pins, label and sent quests come
+    // from the resumed room; the unsent draft does not carry.
+    ui.set_quest_title("".into());
+    ui.set_quest_details("".into());
+    ui.set_selected_preset(-1);
+    ui.set_share_error("".into());
+    ui.set_share_missing("".into());
+    ui.set_share_just_succeeded(false);
+    clear_search(&ui, &state);
     let new_centre = {
         let mut st = state.lock().unwrap();
         let old = (st.centre_lat, st.centre_lon);
@@ -2147,6 +2196,13 @@ fn apply_synced_room(
     ui.set_room_banner(room.banner().into());
     set_sent_quests(&ui, &Some(room.clone()));
     set_share_panel(&ui, &room, &live);
+    // v0.3.30: the collapsed sheet's pinned address follows
+    // the synced pin set — partner adds/removes must not leave
+    // a stale address (or a stale blank) behind.
+    match room.missions.iter().rev().find(|m| m.has_pin()) {
+        Some(m) => ui.set_location_label(m.location_label.clone().unwrap_or_default().into()),
+        None => ui.set_location_label("".into()),
+    }
 }
 
 /// Push the open room to the sync server off-thread. Offline
@@ -2504,12 +2560,12 @@ pub fn run_ui() {
         let w = weak.clone();
         ui.on_coming_back(move || {
             if let Some(ui) = w.upgrade() {
-                // v0.3.0: the rejoin field starts EMPTY every time
-                // COMING BACK opens. In 0.2.3 it retained the last
-                // code and typing appended to it, so a QD- code
-                // typed after a DROP- code became one long garbage
-                // string instead of replacing it.
-                ui.set_rejoin_code("".into());
+                // v0.3.30: OPEN A LINK (was COMING BACK with a
+                // pairing-code field — codes only ever reopened
+                // a room saved on THIS device, so sessions
+                // history replaced them; the link field stays
+                // as the invite fallback). It starts EMPTY
+                // every time it opens.
                 ui.set_rejoin_link("".into());
                 ui.set_screen(1);
             }
@@ -2519,16 +2575,10 @@ pub fn run_ui() {
         let w = weak.clone();
         ui.on_back_to_start(move || {
             if let Some(ui) = w.upgrade() {
-                // v0.3.18: clear the rejoin fields on LEAVING
-                // COMING BACK too (the < Back button path; the
-                // Android BACK path clears them in .slint
-                // handle-back). Entering already clears them
-                // (on_coming_back), but both ends are covered
-                // now, so no stale code can survive a round
-                // trip — the 0.3.17 Ramus round typed a DROP-
-                // code into a field that still held a rejected
-                // QD- code.
-                ui.set_rejoin_code("".into());
+                // Clear the link field on LEAVING too (the
+                // < Back button path; Android BACK clears it in
+                // .slint handle-back), so no stale link survives
+                // a round trip.
                 ui.set_rejoin_link("".into());
                 // v0.3.25: no start screen — Back from rejoin
                 // returns to the map.
@@ -2557,7 +2607,6 @@ pub fn run_ui() {
                 }
                 ui.set_room_banner("".into());
                 ui.set_share_link("".into());
-                ui.set_share_code("".into());
                 ui.set_share_error("".into());
                 ui.set_share_missing("".into());
                 // v0.3.7: leaving the room resets the
@@ -2571,14 +2620,12 @@ pub fn run_ui() {
                 ui.set_quest_details("".into());
                 ui.set_quest_type(0);
                 ui.set_reward(0);
-                ui.set_location_query("".into());
+                clear_search(&ui, &s);
                 ui.set_location_label("".into());
                 ui.set_has_pin(false);
                 ui.set_pin_x(0.5);
                 ui.set_pin_y(0.5);
                 ui.set_pin_visible(false);
-                ui.set_show_suggestions(false);
-                ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())));
                 ui.set_selected_preset(-1);
                 ui.set_avatar_initial("?".into());
                 set_sent_quests(&ui, &None);
@@ -2801,6 +2848,26 @@ pub fn run_ui() {
             let mut st = s.lock().unwrap();
             st.gesture.cancel();
             st.press_at = None;
+        });
+    }
+    // v0.3.30: EVERY map release that is not a tap reports here
+    // (pan, fling, long-press, invalid). Before this, a pan's
+    // release never reached the classifier, its press stayed
+    // recorded, and the next tap poisoned itself as a phantom
+    // second finger — "tap after pan drops no pin, retry
+    // works". The outcome is discarded: only drop-pin-at may
+    // drop a pin, and it judges its own release.
+    {
+        let s = state.clone();
+        ui.on_map_pointer_up(move |px, py| {
+            let mut st = s.lock().unwrap();
+            let duration_ms = st
+                .press_at
+                .take()
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(u128::MAX);
+            let outcome = st.gesture.up(px as f64, py as f64, duration_ms);
+            eprintln!("[hit] map-pointer-up outcome={outcome:?}");
         });
     }
 
@@ -3442,6 +3509,33 @@ pub fn run_ui() {
     }
 
     // --- sent quests: delete / copy ---
+    // v0.3.30: deleting the LAST pin expires the session and
+    // its link, so it asks first (Yaro, Dec 12, 2026). The
+    // Delete button calls request-delete-quest; Rust decides
+    // authoritatively whether it is the last pin. Cancel in
+    // the popup touches nothing; Delete calls delete-quest
+    // with the pending id and the existing reset runs.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_request_delete_quest(move |id| {
+            if let Some(ui) = w.upgrade() {
+                let last = {
+                    let st = s.lock().unwrap();
+                    st.room
+                        .as_ref()
+                        .map(|room| is_last_pin_delete(room, id.as_str()))
+                        .unwrap_or(false)
+                };
+                if last {
+                    ui.set_pending_delete_id(id);
+                    ui.set_confirm_delete_last(true);
+                } else {
+                    ui.invoke_delete_quest(id);
+                }
+            }
+        });
+    }
     {
         let w = weak.clone();
         let s = state.clone();
@@ -3480,10 +3574,12 @@ pub fn run_ui() {
                             }
                             set_share_panel(&ui, &loaded, &live);
                             set_sent_quests(&ui, &Some(loaded.clone()));
-                            if let Some(m) = loaded.missions.iter().rev().find(|m| m.has_pin()) {
-                                ui.set_location_label(
+                            match loaded.missions.iter().rev().find(|m| m.has_pin()) {
+                                Some(m) => ui.set_location_label(
                                     m.location_label.clone().unwrap_or_default().into(),
-                                );
+                                ),
+                                // v0.3.30: no pin left, no stale address.
+                                None => ui.set_location_label("".into()),
                             }
                         }
                         set_pin_ui(&ui, &s.lock().unwrap());
@@ -3518,12 +3614,17 @@ pub fn run_ui() {
                             }
                         }
                         ui.set_share_link("".into());
-                        ui.set_share_code("".into());
                         ui.set_room_banner("".into());
                         ui.set_location_label("".into());
                         ui.set_quest_title("".into());
                         ui.set_quest_details("".into());
                         ui.set_share_just_succeeded(false);
+                        // v0.3.30: search text/suggestions reset
+                        // with everything else (Ramus 0.3.29).
+                        ui.set_selected_preset(-1);
+                        ui.set_share_error("".into());
+                        ui.set_share_missing("".into());
+                        clear_search(&ui, &s);
                         set_sent_quests(&ui, &None);
                         set_pin_ui(&ui, &s.lock().unwrap());
                         ui.set_toast("All pins removed. Link reset.".into());
@@ -3607,52 +3708,10 @@ pub fn run_ui() {
             }
         });
     }
-    {
-        let w = weak.clone();
-        let s = state.clone();
-        ui.on_copy_code(move || {
-            if let Some(ui) = w.upgrade() {
-                if let Some(loaded) = s.lock().unwrap().room.clone() {
-                    let code = loaded.code.clone();
-                    ui.set_share_code(code.clone().into());
-                    ui.set_share_code_width((code.chars().count() as f32 * 9.5).max(200.0));
-                    if copy_text(&code) {
-                        ui.set_toast("Pairing code copied.".into());
-                    } else {
-                        ui.set_toast("Could not copy - the whole code is shown above.".into());
-                    }
-                }
-            }
-        });
-    }
-
-    // --- rejoin by code / link ---
-    // v0.3.25: both paths (and tapped share links, via
-    // check_incoming_link) load through load_room_into_ui.
-    {
-        let w = weak.clone();
-        let s = state.clone();
-        ui.on_open_code(move |code| {
-            if let Some(ui) = w.upgrade() {
-                match rejoin_code(&code) {
-                    Ok(normalised) => {
-                        let dir = default_data_dir();
-                        match load_room(&dir, &normalised) {
-                            Ok(Some(loaded)) => {
-                                let live = load_live_state(&dir, &loaded.code);
-                                load_room_into_ui(w.clone(), s.clone(), loaded, live);
-                            }
-                            Ok(None) => {
-                                ui.set_toast("No saved room for that code on this device yet. Ask the sender for the share link.".into());
-                            }
-                            Err(e) => ui.set_toast(e.into()),
-                        }
-                    }
-                    Err(e) => ui.set_toast(e.to_string().into()),
-                }
-            }
-        });
-    }
+    // --- open a pasted link (v0.3.30: pairing-code entry is
+    // gone — codes only reopened rooms saved on this device,
+    // which sessions history does better; old links, live and
+    // snapshot, still open here and by tapping them) ---
     {
         let w = weak.clone();
         let s = state.clone();
@@ -3735,7 +3794,6 @@ pub fn run_ui() {
                 }
                 ui.set_room_banner("".into());
                 ui.set_share_link("".into());
-                ui.set_share_code("".into());
                 ui.set_share_error("".into());
                 ui.set_share_missing("".into());
                 ui.set_share_just_succeeded(false);
@@ -3745,6 +3803,9 @@ pub fn run_ui() {
                 ui.set_has_pin(false);
                 ui.set_pin_visible(false);
                 ui.set_selected_preset(-1);
+                // v0.3.30: a new session starts with an empty
+                // search pill (Ramus 0.3.29: text persisted).
+                clear_search(&ui, &s);
                 set_sent_quests(&ui, &None);
                 set_pin_ui(&ui, &s.lock().unwrap());
                 ui.set_sheet_expanded(false);
@@ -3904,6 +3965,27 @@ mod tests {
             None,
         ));
         room
+    }
+
+    #[test]
+    fn last_pin_delete_prompts_only_for_the_final_pin() {
+        // v0.3.30: only deleting the final pinned quest asks
+        // for confirmation; non-last and pin-less never do.
+        let share = |existing: Option<Room>, title: &str| {
+            build_shared_room(
+                "Lucia", "Jay", title, "details", QuestType::Gifts, Reward::Two,
+                Some("Miami Beach".into()), Some((25.79, -80.13)), "", existing,
+            )
+            .expect("share builds")
+        };
+        let room = share(None, "Flowers");
+        let only = room.missions[0].id.clone();
+        assert!(is_last_pin_delete(&room, &only));
+        assert!(!is_last_pin_delete(&room, "no-such-id"));
+        let room = share(Some(room), "Coffee");
+        for m in &room.missions {
+            assert!(!is_last_pin_delete(&room, &m.id), "two pins: no prompt");
+        }
     }
 
     #[test]

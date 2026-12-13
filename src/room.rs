@@ -2,13 +2,26 @@
 // Copyright (c) 2026 RaggedyBlueBox
 // SPDX-License-Identifier: MIT
 //
-// Pairing codes and rooms. v0.2.2 format: `DROP-AAAA-AAAA-AAAA`
-// ("DROP-" + 3 groups of 4 uppercase letters/digits, dash-separated).
-// This is Quest Drop's OWN code format — it is deliberately different
-// from the website that inspired the app, and it is NOT cross-compatible
-// with it: a website code will not open a Quest Drop room, and a Quest
-// Drop code will not open a website room. The code is the room key:
-// no account, no server.
+// Rooms and their internal codes. Format (v0.2.2):
+// `DROP-AAAA-AAAA-AAAA` ("DROP-" + 3 groups of 4 uppercase
+// letters/digits, dash-separated), deliberately different from
+// the website that inspired the app and NOT cross-compatible
+// with it (QD- codes are rejected, see tests).
+//
+// v0.3.30: the code is an INTERNAL storage key only — it names
+// the room's local files (`room-DROP-....json`,
+// `live-DROP-....json`) and nothing else. It used to be shown
+// as a "pairing code", but it never paired anything: entering
+// it only reopened a room already saved on the same device.
+// It cannot join a live room from another phone — 12 chars
+// from a 32-char alphabet is 60 bits, and the live link's
+// room id + 256-bit decryption key cannot be squeezed into
+// that without weakening the end-to-end encryption, which we
+// will not do for a short code. Yaro agreed Dec 12, 2026:
+// pairing-code UI removed; sessions history resumes rooms,
+// the live link invites the partner, old links still open.
+// The generate/validate helpers stay so existing stored rooms
+// and old snapshot links keep working untouched.
 
 use rand::seq::IndexedRandom;
 
@@ -21,7 +34,7 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// The prefix of every Quest Drop pairing code.
 pub const CODE_PREFIX: &str = "DROP";
 
-/// Generate a fresh pairing code, e.g. `DROP-7K2Q-9XM4-3AB8`.
+/// Generate a fresh internal room code, e.g. `DROP-7K2Q-9XM4-3AB8`.
 pub fn generate_pairing_code() -> String {
     let mut rng = rand::rng();
     let mut groups = Vec::with_capacity(3);
@@ -76,10 +89,9 @@ pub fn create_room(sender_name: &str, partner_name: &str) -> Room {
     )
 }
 
-/// Rejoin check: a code is usable when it is well-formed. The actual
-/// room data is then loaded from local storage by that code
-/// (see `storage`); a well-formed code with no saved room is reported
-/// by the caller as "room not found", not as an invalid code.
+/// Back-compat validation for stored codes (no UI enters a
+/// code any more — v0.3.30). Well-formed DROP- codes pass;
+/// QD- website codes and garbage are rejected.
 pub fn rejoin_code(code: &str) -> Result<String, &'static str> {
     let code = normalize_pairing_code(code);
     if is_valid_pairing_code(&code) {

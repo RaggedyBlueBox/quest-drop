@@ -26,16 +26,17 @@
 // Rendering model: the existing centred tile grid stays (pan
 // translation, pinch scale, zoom crossfade, pins, sheet — all
 // untouched). Each grid CELL is rendered from vector data into
-// a 512px image, with a half-cell margin rendered around it and
-// cropped away, so labels crossing cell edges are placed from
-// the same expanded candidate set neighbouring cells see and
-// land at identical global positions — no seams, no clipped
-// names. Style sizes are in LOGICAL pixels (what the user
+// a 512px image, with a FULL-cell margin rendered around it
+// (v0.3.30: half a cell was not enough — a street name can be
+// wider than half a cell, and the Ramus 0.3.29 test saw names
+// clipped at cell seams) and cropped away, so labels crossing
+// cell edges are placed from the same expanded candidate set
+// neighbouring cells see and land at identical global
+// positions — no seams, no clipped names. Style sizes are in LOGICAL pixels (what the user
 // sees) and scaled by render_px / tile_px, so a street name is
 // the same readable size on every phone, tablet, and foldable,
 // just sharper where the display is sharper.
 
-use std::collections::HashSet;
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -1018,29 +1019,123 @@ fn stroke(width: f32) -> Stroke {
     }
 }
 
-/// Render one display cell from its source tile (fetching it).
+/// Merge the 3x3 source tiles around (sx, sy) into one feature
+/// set in the centre tile's extent coordinates (v0.3.30).
+/// A cell near a source-tile edge needs the neighbouring
+/// tile's geometry and name features, or labels crossing that
+/// edge are placed from different data on each side and clip
+/// at the seam (Ramus 0.3.29: "Jefferson/West Ave" cut, stray
+/// "Dr" / "n Street" fragments). The centre tile is required;
+/// neighbours are best-effort (a missing neighbour only means
+/// that edge renders from the centre tile's buffer geometry
+/// until the neighbour lands in cache). x wraps at the
+/// antimeridian, y clamps at the poles. Tiles whose extent
+/// differs from the centre's are skipped (OpenFreeMap uses
+/// 4096 everywhere; a mismatch would misplace geometry).
+fn merged_source_tile(
+    spec: &RenderSpec,
+    zoom: u8,
+    sx: u32,
+    sy: u32,
+    fetch: bool,
+) -> Option<ParsedTile> {
+    let get = |x: u32, y: u32| {
+        if fetch {
+            fetch_parsed_tile(zoom, x, y)
+        } else {
+            cached_parsed_tile(zoom, x, y)
+        }
+    };
+    let centre = get(sx, sy)?;
+    let extent = centre.extent;
+    // Only features intersecting the expanded view (cell plus
+    // full-cell margin) are cloned in — the rest of the 3x3
+    // neighbourhood can never be drawn or judged for labels,
+    // and cloning it per cell was the render hot spot.
+    let (_, _, _, shift) = source_tile_for(spec.zoom, spec.x, spec.y);
+    let cell_extent = extent / (1u32 << shift) as f32;
+    let origin_x = (spec.x % (1u32 << shift)) as f32 * cell_extent;
+    let origin_y = (spec.y % (1u32 << shift)) as f32 * cell_extent;
+    let view = (
+        origin_x - cell_extent,
+        origin_y - cell_extent,
+        origin_x + cell_extent * 2.0,
+        origin_y + cell_extent * 2.0,
+    );
+    let max_tile = 1i64 << zoom;
+    let mut features: Vec<Feature> = Vec::new();
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let nx = (sx as i64 + dx).rem_euclid(max_tile) as u32;
+            let ny = (sy as i64 + dy).clamp(0, max_tile - 1) as u32;
+            // Clamped pole rows would duplicate the centre row
+            // at a wrong offset; skip repeats of the centre.
+            if (dx, dy) != (0, 0) && nx == sx && ny == sy {
+                continue;
+            }
+            let tile = if (dx, dy) == (0, 0) {
+                Some(centre.clone())
+            } else {
+                get(nx, ny)
+            };
+            let Some(tile) = tile else { continue };
+            if (tile.extent - extent).abs() > 0.5 {
+                continue;
+            }
+            let (ox, oy) = (dx as f32 * extent, dy as f32 * extent);
+            for f in &tile.features {
+                if f.bbox.2 + ox < view.0
+                    || f.bbox.0 + ox > view.2
+                    || f.bbox.3 + oy < view.1
+                    || f.bbox.1 + oy > view.3
+                {
+                    continue;
+                }
+                let mut f = f.clone();
+                for ring in &mut f.rings {
+                    for pt in &mut ring.pts {
+                        pt.0 += ox;
+                        pt.1 += oy;
+                    }
+                }
+                f.bbox.0 += ox;
+                f.bbox.1 += oy;
+                f.bbox.2 += ox;
+                f.bbox.3 += oy;
+                features.push(f);
+            }
+        }
+    }
+    Some(ParsedTile { extent, features })
+}
+
+/// Render one display cell from its source tile and neighbours
+/// (fetching what is missing).
 pub fn render_cell(spec: &RenderSpec) -> Option<GradedTile> {
     let (sz, sx, sy, _) = source_tile_for(spec.zoom, spec.x, spec.y);
-    let tile = fetch_parsed_tile(sz, sx, sy)?;
+    let tile = merged_source_tile(spec, sz, sx, sy, true)?;
     Some(render_from_parsed(spec, &tile))
 }
 
 /// Disk-only render (no network) for instant/prefetch paths.
 pub fn render_cell_cached(spec: &RenderSpec) -> Option<GradedTile> {
     let (sz, sx, sy, _) = source_tile_for(spec.zoom, spec.x, spec.y);
-    let tile = cached_parsed_tile(sz, sx, sy)?;
+    let tile = merged_source_tile(spec, sz, sx, sy, false)?;
     Some(render_from_parsed(spec, &tile))
 }
 
-/// Render a cell from an already-parsed source tile. The canvas
-/// is the cell plus a half-cell margin on every side, cropped
-/// at the end: geometry and labels near the edge are drawn from
-/// the same expanded view neighbouring cells use, so nothing
-/// clips or seams at cell boundaries.
+/// Render a cell from an already-parsed (merged) source tile.
+/// The canvas is the cell plus a FULL-cell margin on every
+/// side (v0.3.30, was half a cell), cropped at the end:
+/// geometry and labels near the edge are drawn from the same
+/// expanded view neighbouring cells use, so nothing clips or
+/// seams at cell boundaries. The margin must exceed the
+/// widest label's reach or a name centred near a seam is
+/// judged against different neighbours on each side.
 pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     let pal = palette(spec.theme);
     let render = spec.render_px.max(64) as f32;
-    let margin = render / 2.0;
+    let margin = render;
     let canvas = (render + 2.0 * margin) as u32;
     let k = spec.px_per_logical.max(0.5); // render px per logical px
     let zoom = spec.zoom;
@@ -1058,10 +1153,10 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     };
     // Expanded view in extent coordinates (culling box).
     let view = (
-        origin_x - cell_extent / 2.0,
-        origin_y - cell_extent / 2.0,
-        origin_x + cell_extent * 1.5,
-        origin_y + cell_extent * 1.5,
+        origin_x - cell_extent,
+        origin_y - cell_extent,
+        origin_x + cell_extent * 2.0,
+        origin_y + cell_extent * 2.0,
     );
     let in_view = |f: &Feature| {
         f.bbox.2 >= view.0 && f.bbox.0 <= view.2 && f.bbox.3 >= view.1 && f.bbox.1 <= view.3
@@ -1335,25 +1430,82 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
         }
     }
 
-    // Collision rejection in priority order; same-name dedupe
-    // inside the expanded view (neighbouring cells expand over
-    // the same ground, so they pick the same winner and the
-    // label lands at the same global spot in both).
+    // Collision rejection in priority order (v0.3.30 seam fix).
+    // Three things make neighbouring cells agree on every
+    // label that touches their shared seam, so a name is drawn
+    // whole across both crops or not at all — never clipped:
+    // (1) a DETERMINISTIC total rank: priority, then width,
+    // then the label's GLOBAL centre (cell origin + canvas
+    // offset), then text. The old sort stopped at width, so
+    // same-name copies (identical width) kept feature-iteration
+    // order, which differs per cell — each side picked a
+    // different winner at a different spot.
+    // (2) same-name dedupe is LOCAL and only against PLACED
+    // labels within one cell width. The old dedupe consumed
+    // the name for the first candidate anywhere in the
+    // expanded view, even one lying wholly in the margin that
+    // this cell never draws — so the copy crossing the seam
+    // was suppressed here but drawn by the neighbour, leaving
+    // a clipped fragment ("Dr", "n Street" on Ramus 0.3.29).
+    // (3) the full-cell margin + merged neighbour source
+    // tiles above, so both cells judge a seam label against
+    // the same nearby candidates.
+    let global = |l: &Label| {
+        (
+            spec.x as f32 * render + (l.cx - margin),
+            spec.y as f32 * render + (l.cy - margin),
+        )
+    };
     labels.sort_by(|a, b| {
+        let (ax, ay) = global(a);
+        let (bx, by) = global(b);
         a.priority
             .cmp(&b.priority)
             .then_with(|| b.width_px.partial_cmp(&a.width_px).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.text.cmp(&b.text))
     });
+    // Same-name suppression, decided by RANK alone (not by
+    // placement): a label is suppressed when a higher-ranked
+    // copy of the same name sits within 0.6 cell widths. Both
+    // neighbours see that copy (full-cell margin), so both
+    // suppress or both draw — the seam cannot clip. A copy
+    // further away may repeat, like a real map repeating a
+    // street name along its length.
+    let dedupe_radius = render * 0.6;
+    let mut suppressed = vec![false; labels.len()];
+    {
+        // Group by dedupe key first: only same-name copies can
+        // suppress, so the check is per-name, not O(n^2).
+        let mut by_key: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, l) in labels.iter().enumerate() {
+            by_key.entry(l.dedupe.as_str()).or_default().push(i);
+        }
+        for idxs in by_key.values() {
+            for (pos, &i) in idxs.iter().enumerate() {
+                let l = &labels[i];
+                suppressed[i] = idxs[..pos].iter().any(|&j| {
+                    let h = &labels[j];
+                    (h.cx - l.cx).abs() < dedupe_radius
+                        && (h.cy - l.cy).abs() < dedupe_radius
+                });
+            }
+        }
+    }
     let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for label in &labels {
-        if !seen.insert(label.dedupe.clone()) {
+    for (label, &is_suppressed) in labels.iter().zip(&suppressed) {
+        if is_suppressed {
             continue;
         }
         let box_ = label.aabb();
         // Keep labels whose box touches the cropped cell (plus a
         // small bleed) — margin-only labels belong to the
         // neighbouring cell's crop, identically placed there.
+        // They still take part in collision/dedupe below when
+        // they touch THIS core; margin-only ones never consume
+        // a name (that was the clipping bug).
         let (core_min, core_max) = (margin - 4.0 * k, margin + render + 4.0 * k);
         if box_.2 < core_min || box_.0 > core_max || box_.3 < core_min || box_.1 > core_max {
             continue;
@@ -1536,6 +1688,66 @@ mod tests {
         assert_eq!(MapTheme::Night.toggled(), MapTheme::Day);
         assert_eq!(MapTheme::from_name("night"), Some(MapTheme::Night));
         assert_eq!(MapTheme::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn label_crossing_cell_seam_draws_in_both_cells() {
+        // v0.3.30 regression (Ramus 0.3.29 clipped names):
+        // "Jefferson Avenue" centred on the seam between two
+        // z15 cells, plus a same-name decoy that lies wholly
+        // in the left cell's margin (right cell's core) and
+        // comes FIRST in feature order. The old global dedupe
+        // let the decoy consume the name in the left cell, so
+        // the seam label was suppressed there and drawn only
+        // by the right cell — a clipped fragment. Now both
+        // cells must draw their half.
+        let road_name = |x0: f32, x1: f32, y: f32| Feature {
+            layer: Layer::TransportationName,
+            class: "minor".to_string(),
+            name: Some("Jefferson Avenue".to_string()),
+            admin_level: None,
+            maritime: false,
+            tunnel: false,
+            geom_type: 2,
+            rings: vec![Ring { pts: vec![(x0, y), (x1, y)], closed: false }],
+            bbox: (x0, y, x1, y),
+        };
+        let tile = ParsedTile {
+            extent: 4096.0,
+            features: vec![
+                road_name(2900.0, 3500.0, 300.0), // decoy, first
+                road_name(1500.0, 2600.0, 1024.0), // crosses seam x=2048
+            ],
+        };
+        let spec = |x: u32| RenderSpec {
+            theme: MapTheme::Night,
+            zoom: 15,
+            x,
+            y: 13952,
+            render_px: 512,
+            px_per_logical: 512.0 / 160.0,
+        };
+        let left = render_from_parsed(&spec(9090), &tile);
+        let right = render_from_parsed(&spec(9091), &tile);
+        // Label fill is white at night; land is dark purple.
+        // Count white ink near the seam row (crop row ~256)
+        // on each side of the seam.
+        let ink = |img: &GradedTile, cols: std::ops::Range<usize>| {
+            let mut n = 0usize;
+            for row in 225..290usize {
+                for col in cols.clone() {
+                    let i = (row * 512 + col) * 3;
+                    if img.pixels[i] > 200 && img.pixels[i + 1] > 200 && img.pixels[i + 2] > 200 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let left_ink = ink(&left, 380..512);
+        let right_ink = ink(&right, 0..132);
+        assert!(left_ink > 50, "left half of seam label missing: {left_ink} ink px");
+        assert!(right_ink > 50, "right half of seam label missing: {right_ink} ink px");
     }
 
     #[test]
