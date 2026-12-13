@@ -48,6 +48,22 @@ import java.nio.charset.StandardCharsets;
 // JNI as synthesized MotionEvents so MapLibre's own detectors
 // give photo-smooth pan/pinch/double-tap.
 //
+// v0.3.36 gesture fixes (Yaro's phone): (1) double-tap
+// zoom sometimes zoomed OUT briefly then in — two owners
+// were zooming at once: MapLibre's native double-tap /
+// quick-zoom detectors (fed by the forwarded tap pairs)
+// AND Rust's armed double-tap + zoom-drag. Native
+// double-tap and quick-zoom are now DISABLED; Rust is the
+// single owner of double-tap zoom (monotonic animate) and
+// one-finger zoom-drag. Pinch stays native. (2) Pinch felt
+// removed: Slint's single-pointer TouchArea cancels when
+// the second finger lands, and that forwarded CANCEL
+// killed the pinch stream in the old state machine, which
+// then dropped every MOVE. Rust suppresses single-touch
+// forwards while multi-touch forwards, and GestureStream
+// recovers from inconsistent streams instead of dropping
+// the gesture.
+//
 // v0.3.35 crash fix: Yaro's real phone crashed specifically
 // while zooming (Ramus emulator passed). Suspects, all fixed
 // here: (1) pinch drove a per-event animateCamera(zoomBy, 0)
@@ -80,9 +96,10 @@ public class QuestDropActivity extends NativeActivity {
     // v0.3.35: Rust polls this; true = degrade to CPU map.
     public static volatile boolean mapFailed = false;
 
-    // v0.3.35 synthesized-gesture state machine (main thread
-    // only): 0 idle, 1 one pointer down, 2 two pointers down.
-    private static int gestureState = 0;
+    // v0.3.36 synthesized-gesture stream sanitizer (main
+    // thread only). Pure logic in GestureStream, sequence-
+    // tested on the desktop JVM by the build script.
+    private static final GestureStream gestureStream = new GestureStream();
     // Coalesced one-finger zoom-drag delta (main thread only).
     private double pendingZoomDelta = 0.0;
     private float pendingZoomFx = 0.5f;
@@ -139,6 +156,16 @@ public class QuestDropActivity extends NativeActivity {
                     UiSettings ui = map.getUiSettings();
                     ui.setRotateGesturesEnabled(false);
                     ui.setTiltGesturesEnabled(false);
+                    // v0.3.36 single zoom owner: Rust handles
+                    // double-tap zoom + one-finger zoom-drag;
+                    // MapLibre's native double-tap/quick-zoom
+                    // detectors double-handled the forwarded
+                    // tap pairs (zoom out blip, then in).
+                    // Pinch (zoom gestures) stays native.
+                    ui.setDoubleTapGesturesEnabled(false);
+                    ui.setQuickZoomGesturesEnabled(false);
+                    ui.setZoomGesturesEnabled(true);
+                    ui.setScrollGesturesEnabled(true);
                     ui.setCompassEnabled(false);
                     ui.setLogoEnabled(false);
                     ui.setAttributionEnabled(false);
@@ -262,82 +289,61 @@ public class QuestDropActivity extends NativeActivity {
         setIntent(intent);
     }
 
-    // v0.3.35: dispatch one synthesized event through the
-    // gesture state machine. Inconsistent sequences (the
-    // real-phone zoom crash suspect) are dropped, never
-    // dispatched: MOVE/UP/CANCEL/POINTER_* with no matching
-    // DOWN, duplicate DOWN, POINTER_DOWN while already
-    // two-pointer, POINTER_UP while one-pointer.
+    // v0.3.36: dispatch synthesized events through the
+    // GestureStream sanitizer. Inconsistent sequences are
+    // recovered (see GestureStream), never allowed to kill
+    // a pinch mid-gesture or crash the app.
     private static void dispatchSanitized(MapView mv, int maskedAction,
                                           int actionIndex, int count,
                                           float[] xs, float[] ys) {
         try {
             if (mv == null || mv.getWidth() <= 0 || mv.getHeight() <= 0) return;
-            long now = android.os.SystemClock.uptimeMillis();
-            switch (maskedAction) {
-                case MotionEvent.ACTION_DOWN:
-                    if (gestureState != 0) return;
-                    gestureState = 1;
-                    touchDownTime = now;
-                    count = 1;
-                    break;
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    if (gestureState != 1) return;
-                    gestureState = 2;
-                    count = 2;
-                    actionIndex = 1;
-                    break;
-                case MotionEvent.ACTION_MOVE:
-                    if (gestureState == 0) return;
-                    count = gestureState;
-                    break;
-                case MotionEvent.ACTION_POINTER_UP:
-                    if (gestureState != 2) return;
-                    gestureState = 1;
-                    count = 2;
-                    actionIndex = Math.max(0, Math.min(1, actionIndex));
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (gestureState == 0) return;
-                    count = 1;
-                    gestureState = 0;
-                    break;
-                default:
-                    return;
-            }
-            if (touchDownTime <= 0 || touchDownTime > now) touchDownTime = now;
-            MotionEvent.PointerProperties[] props =
-                    new MotionEvent.PointerProperties[count];
-            MotionEvent.PointerCoords[] coords =
-                    new MotionEvent.PointerCoords[count];
-            for (int i = 0; i < count; i++) {
-                props[i] = new MotionEvent.PointerProperties();
-                props[i].id = i;
-                props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
-                coords[i] = new MotionEvent.PointerCoords();
-                coords[i].x = saneFrac(xs[i]) * mv.getWidth();
-                coords[i].y = saneFrac(ys[i]) * mv.getHeight();
-                coords[i].pressure = 1f;
-                coords[i].size = 1f;
-            }
-            int action = maskedAction;
-            if (maskedAction == MotionEvent.ACTION_POINTER_DOWN
-                    || maskedAction == MotionEvent.ACTION_POINTER_UP) {
-                action = maskedAction
-                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
-            }
-            MotionEvent ev = MotionEvent.obtain(touchDownTime, now, action, count,
-                    props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
-            try {
-                mv.dispatchTouchEvent(ev);
-            } finally {
-                ev.recycle();
+            int[] actions = gestureStream.decide(maskedAction);
+            for (int act : actions) {
+                dispatchOne(mv, act, actionIndex, xs, ys);
             }
         } catch (Throwable t) {
             // A gesture must never crash the app.
             Log.e(TAG, "dispatchSanitized failed action=" + maskedAction, t);
-            gestureState = 0;
+            gestureStream.reset();
+        }
+    }
+
+    private static void dispatchOne(MapView mv, int maskedAction,
+                                    int actionIndex, float[] xs, float[] ys) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (maskedAction == MotionEvent.ACTION_DOWN) {
+            touchDownTime = now;
+        }
+        if (touchDownTime <= 0 || touchDownTime > now) touchDownTime = now;
+        int count = GestureStream.countFor(maskedAction, gestureStream.state());
+        MotionEvent.PointerProperties[] props =
+                new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords =
+                new MotionEvent.PointerCoords[count];
+        for (int i = 0; i < count; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = saneFrac(xs[Math.min(i, xs.length - 1)]) * mv.getWidth();
+            coords[i].y = saneFrac(ys[Math.min(i, ys.length - 1)]) * mv.getHeight();
+            coords[i].pressure = 1f;
+            coords[i].size = 1f;
+        }
+        int action = maskedAction;
+        if (maskedAction == MotionEvent.ACTION_POINTER_DOWN) {
+            action = maskedAction | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        } else if (maskedAction == MotionEvent.ACTION_POINTER_UP) {
+            int idx = Math.max(0, Math.min(1, actionIndex));
+            action = maskedAction | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        }
+        MotionEvent ev = MotionEvent.obtain(touchDownTime, now, action, count,
+                props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0);
+        try {
+            mv.dispatchTouchEvent(ev);
+        } finally {
+            ev.recycle();
         }
     }
 
@@ -455,6 +461,50 @@ public class QuestDropActivity extends NativeActivity {
         });
     }
 
+    // v0.3.36: Rust-owned double-tap zoom. One monotonic
+    // camera animation to the focal target — no native
+    // detector competing, no reverse blip.
+    public static void zoomAnimate(double lat, double lon, double zoom, int durationMs) {
+        QuestDropActivity a = staticActivity;
+        if (a == null || mapFailed) return;
+        double la = sane(lat, -85, 85, camLat);
+        double lo = sane(lon, -180, 180, camLon);
+        double z = sane(zoom, 3, 19, camZoom);
+        int dur = Math.max(1, Math.min(1000, durationMs));
+        a.handler.post(() -> {
+            try {
+                if (a.map == null) return;
+                a.map.animateCamera(CameraUpdateFactory.newCameraPosition(
+                        new CameraPosition.Builder()
+                                .target(new LatLng(la, lo)).zoom(z).build()), dur);
+            } catch (Throwable t) {
+                Log.e(TAG, "zoomAnimate failed", t);
+            }
+        });
+    }
+
+    // v0.3.36: one-finger zoom-drag release settle —
+    // animate to the exact whole zoom anchored at the tap,
+    // so sub-step drift returns smoothly instead of leaving
+    // the camera zoomed out a blip.
+    public static void zoomSettle(double zoom, float fx, float fy) {
+        QuestDropActivity a = staticActivity;
+        if (a == null || mapFailed) return;
+        double z = sane(zoom, 3, 19, camZoom);
+        a.handler.post(() -> {
+            try {
+                if (a.map == null || a.mapView == null) return;
+                android.graphics.PointF p = new android.graphics.PointF(
+                        saneFrac(fx) * a.mapView.getWidth(),
+                        saneFrac(fy) * a.mapView.getHeight());
+                a.map.setZoom(z, p, 180);
+                a.publishCamera();
+            } catch (Throwable t) {
+                Log.e(TAG, "zoomSettle failed", t);
+            }
+        });
+    }
+
     public static void setPins(String json) {
         QuestDropActivity a = staticActivity;
         if (a == null || json == null) return;
@@ -518,7 +568,7 @@ public class QuestDropActivity extends NativeActivity {
     @Override protected void onPause() {
         try { if (mapView != null) mapView.onPause(); }
         catch (Throwable t) { Log.e(TAG, "mapView.onPause failed", t); }
-        gestureState = 0;
+        gestureStream.reset();
         super.onPause();
     }
     @Override protected void onStop() {
@@ -532,7 +582,7 @@ public class QuestDropActivity extends NativeActivity {
         staticMapView = null;
         staticActivity = null;
         mapReady = false;
-        gestureState = 0;
+        gestureStream.reset();
         super.onDestroy();
     }
     @Override public void onLowMemory() {

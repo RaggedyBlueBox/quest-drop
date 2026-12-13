@@ -113,6 +113,29 @@ component HeartIcon inherits Rectangle {
     }
 }
 
+// Trash icon, drawn natively (v0.3.36 session delete).
+// No unicode glyphs. Viewbox 22x22: lid, handle, bin, ribs.
+component TrashIcon inherits Rectangle {
+    in property <color> icon-color: Theme.muted;
+    in property <length> icon-size: 22px;
+    width: icon-size;
+    height: icon-size;
+    Rectangle { x: 7px; y: 2px; width: 8px; height: 3px; border-radius: 1.5px; background: root.icon-color; }
+    Rectangle { x: 2px; y: 5px; width: 18px; height: 3px; border-radius: 1.5px; background: root.icon-color; }
+    Path {
+        x: 4px; y: 9px; width: 14px; height: 12px;
+        viewbox-width: 14; viewbox-height: 12;
+        fill: root.icon-color;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 14; y: 0; }
+        LineTo { x: 12.5; y: 12; }
+        LineTo { x: 1.5; y: 12; }
+        Close { }
+    }
+    Rectangle { x: 8px; y: 11px; width: 2px; height: 7px; border-radius: 1px; background: Theme.surface; }
+    Rectangle { x: 12px; y: 11px; width: 2px; height: 7px; border-radius: 1px; background: Theme.surface; }
+}
+
 // Type icons, drawn natively. kind: 0 Errands, 1 Fitness, 2 Driving,
 // 3 Shopping, 4 Food, 5 Dates, 6 Gifts, 7 Home. No unicode glyphs.
 // v0.3.23 redesign: each type has its OWN colour (see
@@ -932,7 +955,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.35";
+    in property <string> app-version: "0.3.36";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1419,6 +1442,10 @@ export component AppWindow inherits Window {
     callback request-delete-quest(string);
     in-out property <bool> confirm-delete-last: false;
     in-out property <string> pending-delete-id: "";
+    // v0.3.36: delete a whole session from HISTORY (trash).
+    in-out property <bool> confirm-delete-session: false;
+    in-out property <string> pending-delete-session-code: "";
+    in-out property <string> pending-delete-session-title: "";
     callback toggle-done(string);
     callback copy-link(string);
     // v0.3.30: pairing-code UI removed (Yaro, Dec 12, 2026):
@@ -1431,6 +1458,7 @@ export component AppWindow inherits Window {
     callback open-history();
     callback resume-session(string);
     callback start-new-session();
+    callback delete-session(string);
     // v0.3.29 day/night map toggle (three-dots menu).
     callback toggle-map-theme();
     callback leave-room();
@@ -1626,7 +1654,7 @@ export component AppWindow inherits Window {
                     font-weight: 800;
                 }
                 Text {
-                    text: "Your sessions. Tap one to resume it, pins and all.";
+                    text: "Your sessions. Tap one to resume it, pins and all. Trash deletes a session and expires its link.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
@@ -1653,7 +1681,7 @@ export component AppWindow inherits Window {
                     }
                     VerticalLayout {
                         padding-left: 16px;
-                        padding-right: 16px;
+                        padding-right: 64px;
                         alignment: center;
                         spacing: 4px;
                         Text {
@@ -1668,6 +1696,30 @@ export component AppWindow inherits Window {
                             color: Theme.muted;
                             font-size: 13px;
                             overflow: elide;
+                        }
+                    }
+                    // v0.3.36 trash: delete this whole session
+                    // (asks first — its link will expire).
+                    // Sits above the row TouchArea on the right;
+                    // 48px target for bulk deleting.
+                    Rectangle {
+                        x: parent.width - 56px;
+                        y: (parent.height - 48px) / 2;
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 24px;
+                        background: trash-touch.pressed ? #3a1626 : transparent;
+                        TrashIcon {
+                            x: 13px;
+                            y: 13px;
+                            icon-color: trash-touch.pressed ? Theme.pink : Theme.muted;
+                        }
+                        trash-touch := TouchArea {
+                            clicked => {
+                                root.pending-delete-session-code = session.code;
+                                root.pending-delete-session-title = session.title;
+                                root.confirm-delete-session = true;
+                            }
                         }
                     }
                 }
@@ -1928,25 +1980,10 @@ export component AppWindow inherits Window {
                             heart-color: #ffffff;
                         }
                     }
-                    // No pin yet: a pink target ring at the centre
-                    // shows where DROP PIN HERE will drop it.
-                    if !root.has-pin: Rectangle {
-                        x: parent.width / 2 - 16px;
-                        y: parent.height / 2 - 16px;
-                        width: 32px;
-                        height: 32px;
-                        border-radius: 16px;
-                        border-width: 3px;
-                        border-color: Theme.pink;
-                    }
-                    if !root.has-pin: Rectangle {
-                        x: parent.width / 2 - 4px;
-                        y: parent.height / 2 - 4px;
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: Theme.pink;
-                    }
+                    // v0.3.36: no centre target ring/dot — Yaro:
+                    // "you left a big dot just in the middle of
+                    // the map, we don't need that." Pins appear
+                    // only where the user dropped them.
                     // Tap anywhere on the map to drop a manual pin
                     // at that exact spot (v0.2.2). v0.3.1: tap vs
                     // drag is decided here, not by `clicked` —
@@ -3544,7 +3581,10 @@ export component AppWindow inherits Window {
     // either way — this is about not hiding the header.
     if root.toast != "": Rectangle {
         x: 16px;
-        y: root.screen != 2 ? 140px : (root.sheet-expanded && !root.wide ? root.sheet-base-y + 68px : root.pill-y + 72px);
+        // v0.3.36: on HISTORY the toast sits at the bottom —
+        // at y140 it covered the HISTORY heading/subtitle
+        // after a session delete.
+        y: root.screen == 3 ? parent.height - 150px : root.screen != 2 ? 140px : (root.sheet-expanded && !root.wide ? root.sheet-base-y + 68px : root.pill-y + 72px);
         width: root.wide && root.sheet-expanded ? parent.width - 440px - 32px : parent.width - 32px;
         height: 64px;
         border-radius: 16px;
@@ -3622,6 +3662,79 @@ export component AppWindow inherits Window {
                             root.confirm-delete-last = false;
                             root.delete-quest(root.pending-delete-id);
                             root.pending-delete-id = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // ---- v0.3.36 delete-session confirmation ----
+    // Trash in HISTORY: deleting a session removes it
+    // locally and deletes its live server room, so the link
+    // expires for everyone — same warning as last-pin.
+    // Cancel touches nothing; Delete stays on HISTORY so
+    // bulk-deleting is trash, confirm, repeat.
+    if root.confirm-delete-session: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000B3;
+        TouchArea { width: parent.width; height: parent.height; }
+        Rectangle {
+            x: 32px;
+            y: parent.height / 2 - 140px;
+            width: parent.width - 64px;
+            height: 268px;
+            border-radius: 24px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: "Delete this session?";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.pending-delete-session-title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                Text {
+                    text: "This session and its link will expire. You'll need to make a new one.";
+                    color: Theme.muted;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    QButton {
+                        label: "Cancel";
+                        primary: false;
+                        horizontal-stretch: 1;
+                        pressed => {
+                            root.confirm-delete-session = false;
+                            root.pending-delete-session-code = "";
+                            root.pending-delete-session-title = "";
+                        }
+                    }
+                    QButton {
+                        label: "Delete";
+                        primary: true;
+                        horizontal-stretch: 1;
+                        pressed => {
+                            root.confirm-delete-session = false;
+                            root.delete-session(root.pending-delete-session-code);
+                            root.pending-delete-session-code = "";
+                            root.pending-delete-session-title = "";
                         }
                     }
                 }

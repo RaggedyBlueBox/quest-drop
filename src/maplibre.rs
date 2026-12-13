@@ -186,6 +186,44 @@ pub fn zoom_by(delta: f64, fx: f32, fy: f32) {
     let _ = (delta, fx, fy);
 }
 
+/// v0.3.36: Rust-owned double-tap zoom — one monotonic
+/// camera animation to the focal target. MapLibre's native
+/// double-tap/quick-zoom detectors are disabled in Java so
+/// nothing competes (the zoom-out-then-in blip).
+pub fn zoom_animate(lat: f64, lon: f64, zoom: f64, duration_ms: i32) {
+    let (lat, lon, zoom) = (sane_lat(lat), sane_lon(lon), sane_zoom(zoom));
+    let duration_ms = duration_ms.clamp(1, 1000);
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::JValue;
+        jni_static!("zoomAnimate", "(DDDI)V", [
+            JValue::Double(lat),
+            JValue::Double(lon),
+            JValue::Double(zoom),
+            JValue::Int(duration_ms),
+        ]);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (lat, lon, zoom, duration_ms);
+}
+
+/// v0.3.36: one-finger zoom-drag release settle to the
+/// exact whole zoom, anchored at the tap fraction.
+pub fn zoom_settle(zoom: f64, fx: f32, fy: f32) {
+    let (zoom, fx, fy) = (sane_zoom(zoom), sane_fraction(fx), sane_fraction(fy));
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::JValue;
+        jni_static!("zoomSettle", "(DFF)V", [
+            JValue::Double(zoom),
+            JValue::Float(fx),
+            JValue::Float(fy),
+        ]);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (zoom, fx, fy);
+}
+
 pub fn set_pins_geojson(json: &str) {
     #[cfg(target_os = "android")]
     {

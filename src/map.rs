@@ -587,6 +587,26 @@ pub fn one_finger_zoom_scale(dy_px: f32) -> f32 {
     2f32.powf(-dy_px / 180.0).clamp(0.2, 5.0)
 }
 
+/// v0.3.36: one-finger zoom-drag deadzone. Yaro's phone:
+/// double-tapping to zoom in sometimes zoomed OUT for a
+/// second first. Root cause: the zoom-drag armed on the
+/// second tap activated after only 10px of travel, and a
+/// real thumb drifts down ~10-20px landing the second tap —
+/// that drift read as drag-down = zoom out, then the
+/// double-tap zoomed in. Now activation needs a deliberate
+/// 28px drag, and the scale is computed from travel BEYOND
+/// the deadzone, so activation itself never jumps the zoom
+/// in either direction. Pure, unit-tested.
+pub const ZOOM_DRAG_DEADZONE_PX: f32 = 28.0;
+
+pub fn one_finger_zoom_scale_deadzone(dy_px: f32) -> Option<f32> {
+    if dy_px.abs() <= ZOOM_DRAG_DEADZONE_PX {
+        return None;
+    }
+    let effective = dy_px - ZOOM_DRAG_DEADZONE_PX * dy_px.signum();
+    Some(one_finger_zoom_scale(effective))
+}
+
 /// Focal fraction for an anchored zoom: where the centre must
 /// move to (as a map fraction) so the tapped spot stays under
 /// the finger when the effective scale changes by `scale`
@@ -1021,6 +1041,17 @@ mod tests {
         assert_eq!(pinch_target_zoom(15, one_finger_zoom_scale(-40.0)), 15, "small drag stays");
         assert_eq!(one_finger_zoom_scale(-10000.0), 5.0, "clamped");
         assert_eq!(one_finger_zoom_scale(10000.0), 0.2, "clamped");
+        // v0.3.36 deadzone: thumb drift on the second tap of
+        // a double-tap must never zoom out (or in).
+        assert_eq!(one_finger_zoom_scale_deadzone(0.0), None);
+        assert_eq!(one_finger_zoom_scale_deadzone(15.0), None, "downward thumb drift is not a zoom-out drag");
+        assert_eq!(one_finger_zoom_scale_deadzone(-28.0), None);
+        let just_in = one_finger_zoom_scale_deadzone(-29.0).unwrap();
+        assert!(just_in > 1.0 && just_in < 1.01, "activation is continuous, no jump: {just_in}");
+        let just_out = one_finger_zoom_scale_deadzone(29.0).unwrap();
+        assert!(just_out < 1.0 && just_out > 0.99, "activation is continuous, no jump: {just_out}");
+        assert!((one_finger_zoom_scale_deadzone(-208.0).unwrap() - 2.0).abs() < 0.001, "deadzone + 180px up = one step in");
+        assert!((one_finger_zoom_scale_deadzone(208.0).unwrap() - 0.5).abs() < 0.001, "deadzone + 180px down = one step out");
         // v0.3.32 double-tap tolerance: thumb-realistic.
         assert!(is_double_tap_px(499, 48.0, -48.0));
         assert!(is_double_tap_px(300, 30.0, 20.0), "second tap 30px away is still a double-tap");

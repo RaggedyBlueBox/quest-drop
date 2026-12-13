@@ -26,7 +26,7 @@ use crate::clipboard::copy_text;
 use crate::map::{
     grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
     map_fraction_from_latlon_centred_sized, next_zoom, pan_centre,
-    focal_centre_fraction, is_double_tap_px, one_finger_zoom_scale,
+    focal_centre_fraction, is_double_tap_px, one_finger_zoom_scale_deadzone,
     pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep,
     GestureOutcome, MapGesture, Place, CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON,
     DEFAULT_ZOOM,
@@ -64,6 +64,26 @@ pub fn pin_suppressed_by_multitouch(
 ) -> bool {
     multi_touch_active
         || last_multi_touch_ms_ago.map(|ms| ms < MULTI_TOUCH_SUPPRESS_MS).unwrap_or(false)
+}
+
+/// v0.3.36: forward a single-pointer event to MapLibre
+/// ONLY when no multi-touch sequence is forwarding. Slint's
+/// TouchArea is single-pointer: when the second finger
+/// lands it cancels, and forwarding that CANCEL (or a
+/// one-finger UP) into the pinch stream killed MapLibre's
+/// pinch detector — Yaro's phone: pinch zoom felt removed.
+/// The OS hook forwards the real two-pointer sequence; this
+/// gate keeps Slint's single-pointer echoes out of it.
+/// Pure predicate + thin wrapper, unit-tested below.
+pub fn single_forward_allowed(multi_forwarding: bool) -> bool {
+    !multi_forwarding
+}
+
+fn forward_single_touch(state: &Arc<Mutex<SharedState>>, action: i32, fx: f32, fy: f32) {
+    let allowed = single_forward_allowed(state.lock().unwrap().maplibre_multi_forwarding);
+    if allowed {
+        crate::maplibre::forward_touch(action, fx, fy);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2556,6 +2576,32 @@ fn clear_search(ui: &AppWindow, state: &Arc<Mutex<SharedState>>) {
 /// the pin, animates the recentre, collapses the sheet.
 /// v0.3.28: also installs the room's live state (if any) and
 /// kicks a fetch/merge so partner pins appear.
+/// v0.3.36: refresh the HISTORY session list from disk.
+fn refresh_sessions(ui: &AppWindow) {
+    let dir = default_data_dir();
+    let items: Vec<SessionItem> = list_sessions(&dir)
+        .into_iter()
+        .map(|s| SessionItem {
+            title: s.title().into(),
+            meta: s.meta().into(),
+            code: s.code.into(),
+        })
+        .collect();
+    ui.set_sessions(ModelRc::new(VecModel::from(items)));
+}
+
+/// v0.3.36: delete one saved session entirely — room file
+/// and live state file — returning its live state so the
+/// caller can delete the server room (link expiry). Other
+/// sessions' files are untouched. Pure file logic,
+/// unit-tested with a temp dir.
+pub fn delete_session_files(dir: &std::path::Path, code: &str) -> Option<LiveState> {
+    let live = load_live_state(dir, code);
+    let _ = delete_room(dir, code);
+    delete_live_state(dir, code);
+    live
+}
+
 fn load_room_into_ui(
     weak: Weak<AppWindow>,
     state: Arc<Mutex<SharedState>>,
@@ -3285,7 +3331,7 @@ pub fn run_ui() {
         ui.on_map_pointer_down(move |fx, fy, px, py| {
             #[cfg(debug_assertions)]
             eprintln!("[hit] map-touch down fx={fx:.3} fy={fy:.3}");
-            crate::maplibre::forward_touch(0, fx, fy);
+            forward_single_touch(&s, 0, fx, fy);
             // v0.3.27: feed the gesture classifier — this press
             // may become a pin ONLY if it stays a clean tap.
             let armed = {
@@ -3349,7 +3395,7 @@ pub fn run_ui() {
                     let zooming = s.lock().unwrap().zoom_drag
                         .map(|(_, _, _, _, a)| a).unwrap_or(false);
                     if !zooming && win_w > 0.0 && win_h > 0.0 {
-                        crate::maplibre::forward_touch(2, px / win_w, py / win_h);
+                        forward_single_touch(&s, 2, px / win_w, py / win_h);
                     }
                 }
             }
@@ -3360,20 +3406,26 @@ pub fn run_ui() {
                 match st.zoom_drag {
                     Some((start_py, fx, fy, start_zoom, was_active)) => {
                         let dy = py - start_py;
-                        if !was_active && dy.abs() <= 10.0 {
-                            (None, false)
-                        } else {
-                            let first = !was_active;
-                            st.zoom_drag = Some((start_py, fx, fy, start_zoom, true));
-                            if first {
-                                // Zooming never leaves a pin.
-                                restored_label = restore_tentative_pin(&mut st);
+                        // v0.3.36 deadzone: thumb drift landing
+                        // the second tap (down ~10-20px) used
+                        // to activate zoom-drag as zoom OUT,
+                        // then double-tap zoomed in — the
+                        // reverse blip. Deliberate drag only.
+                        match one_finger_zoom_scale_deadzone(dy) {
+                            None if !was_active => (None, false),
+                            scale_opt => {
+                                let first = !was_active;
+                                st.zoom_drag = Some((start_py, fx, fy, start_zoom, true));
+                                if first {
+                                    // Zooming never leaves a pin.
+                                    restored_label = restore_tentative_pin(&mut st);
+                                }
+                                let lo = 2f32.powi(3 - start_zoom as i32).max(0.2);
+                                let hi = 2f32.powi(19 - start_zoom as i32).min(5.0);
+                                let scale = scale_opt.unwrap_or(1.0).clamp(lo, hi);
+                                st.pinch_live_scale = scale;
+                                (Some(scale), first)
                             }
-                            let lo = 2f32.powi(3 - start_zoom as i32).max(0.2);
-                            let hi = 2f32.powi(19 - start_zoom as i32).min(5.0);
-                            let scale = one_finger_zoom_scale(dy).clamp(lo, hi);
-                            st.pinch_live_scale = scale;
-                            (Some(scale), first)
                         }
                     }
                     None => (None, false),
@@ -3421,7 +3473,9 @@ pub fn run_ui() {
         let s = state.clone();
         let w = weak.clone();
         ui.on_map_gesture_cancel(move || {
-            crate::maplibre::forward_touch(3, 0.5, 0.5);
+            // v0.3.36: never forward Slint's single-pointer
+            // cancel into a forwarding pinch stream.
+            forward_single_touch(&s, 3, 0.5, 0.5);
             let label = {
                 let mut st = s.lock().unwrap();
                 st.gesture.cancel();
@@ -3451,7 +3505,7 @@ pub fn run_ui() {
                 if let Some(ui) = w.upgrade() {
                     let (win_w, win_h) = logical_window_size(&ui);
                     if win_w > 0.0 && win_h > 0.0 {
-                        crate::maplibre::forward_touch(1, px / win_w, py / win_h);
+                        forward_single_touch(&s, 1, px / win_w, py / win_h);
                     }
                 }
             }
@@ -3628,7 +3682,7 @@ pub fn run_ui() {
         ui.on_drop_pin_at(move |fx, fy, px, py| {
             #[cfg(debug_assertions)]
             eprintln!("[hit] drop-pin-at fx={fx:.3} fy={fy:.3}");
-            crate::maplibre::forward_touch(1, fx, fy);
+            forward_single_touch(&s, 1, fx, fy);
             // v0.3.32: an ARMED press (second press inside the
             // double-tap window, near the tentative pin) is a
             // zoom gesture on release — whatever its duration
@@ -3705,12 +3759,19 @@ pub fn run_ui() {
                     }
                     set_pin_ui(&ui, &s.lock().unwrap());
                     if crate::maplibre::active() {
-                        // MapLibre's own double-tap detector
-                        // (forwarded down/up pairs) zooms
-                        // continuously; camera poll syncs state.
-                        let mut st = s.lock().unwrap();
-                        st.zoom = target;
-                        st.maplibre_last_zoom_scale = 1.0;
+                        // v0.3.36 single owner: Rust animates
+                        // the double-tap zoom monotonically to
+                        // the focal target. MapLibre's native
+                        // double-tap/quick-zoom detectors are
+                        // disabled in Java — both zooming at
+                        // once was the out-then-in blip.
+                        let (clat, clon) = {
+                            let mut st = s.lock().unwrap();
+                            st.zoom = target;
+                            st.maplibre_last_zoom_scale = 1.0;
+                            (st.centre_lat, st.centre_lon)
+                        };
+                        crate::maplibre::zoom_animate(clat, clon, target as f64, 300);
                     } else {
                         animate_zoom_to(w.clone(), s.clone(), target);
                     }
@@ -3968,6 +4029,8 @@ pub fn run_ui() {
                 (pinch_target_zoom(start, live), live)
             };
             if crate::maplibre::active() {
+                // Native pinch already drove the camera
+                // continuously; state syncs by poll.
                 let mut st = s.lock().unwrap();
                 st.zoom = target;
                 st.maplibre_last_zoom_scale = 1.0;
@@ -4011,9 +4074,15 @@ pub fn run_ui() {
                 st.centre_lon = lon;
             }
             if crate::maplibre::active() {
-                let mut st = s.lock().unwrap();
-                st.zoom = target;
-                st.maplibre_last_zoom_scale = 1.0;
+                {
+                    let mut st = s.lock().unwrap();
+                    st.zoom = target;
+                    st.maplibre_last_zoom_scale = 1.0;
+                }
+                // v0.3.36: settle to the exact whole zoom
+                // anchored at the tap — sub-step drift
+                // returns smoothly, never leaves a blip.
+                crate::maplibre::zoom_settle(target as f64, fx as f32, fy as f32);
             } else {
                 animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
             }
@@ -4399,16 +4468,7 @@ pub fn run_ui() {
         let w = weak.clone();
         ui.on_open_history(move || {
             if let Some(ui) = w.upgrade() {
-                let dir = default_data_dir();
-                let items: Vec<SessionItem> = list_sessions(&dir)
-                    .into_iter()
-                    .map(|s| SessionItem {
-                        title: s.title().into(),
-                        meta: s.meta().into(),
-                        code: s.code.into(),
-                    })
-                    .collect();
-                ui.set_sessions(ModelRc::new(VecModel::from(items)));
+                refresh_sessions(&ui);
                 ui.set_screen(3);
             }
         });
@@ -4465,6 +4525,68 @@ pub fn run_ui() {
                 ui.set_sheet_expanded(false);
                 ui.set_screen(2);
                 ui.set_toast("New session. Drop a pin to begin.".into());
+            }
+        });
+    }
+
+    // --- v0.3.36 delete a session from HISTORY (trash) ---
+    // Confirmation popup in the UI asks first (link expiry
+    // warning, same as last-pin delete). Delete removes the
+    // session locally AND deletes its live server room so
+    // the link expires for everyone; offline deletes queue
+    // and retry. Deleting the CURRENT session resets to a
+    // fresh state; other sessions are untouched. Stays on
+    // HISTORY so bulk-deleting is trash, confirm, trash,
+    // confirm — no navigation friction.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_delete_session(move |code| {
+            if let Some(ui) = w.upgrade() {
+                let dir = default_data_dir();
+                let (is_current, current_live) = {
+                    let st = s.lock().unwrap();
+                    (
+                        st.room.as_ref().map(|r| r.code.as_str()) == Some(code.as_str()),
+                        st.live.clone(),
+                    )
+                };
+                let file_live = delete_session_files(&dir, code.as_str());
+                let live = if is_current { current_live.or(file_live) } else { file_live };
+                if let Some(live) = live {
+                    if live.version > 0 {
+                        queue_pending_delete(&live);
+                        retry_pending_deletes();
+                    }
+                }
+                if is_current {
+                    {
+                        let mut st = s.lock().unwrap();
+                        st.room = None;
+                        st.live = None;
+                        st.live_etag = None;
+                        st.sync_gen += 1;
+                        st.pin = None;
+                        st.pending_pin_active = false;
+                        st.pending_pin_gen += 1;
+                    }
+                    ui.set_room_banner("".into());
+                    ui.set_share_link("".into());
+                    ui.set_share_error("".into());
+                    ui.set_share_missing("".into());
+                    ui.set_share_just_succeeded(false);
+                    ui.set_quest_title("".into());
+                    ui.set_quest_details("".into());
+                    ui.set_location_label("".into());
+                    ui.set_has_pin(false);
+                    ui.set_pin_visible(false);
+                    ui.set_selected_preset(-1);
+                    clear_search(&ui, &s);
+                    set_sent_quests(&ui, &None);
+                    set_pin_ui(&ui, &s.lock().unwrap());
+                }
+                refresh_sessions(&ui);
+                ui.set_toast("Session deleted. Its link has expired.".into());
             }
         });
     }
@@ -5722,5 +5844,44 @@ mod tests {
         st.last_multi_touch_at =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(701));
         assert!(!multitouch_suppresses_pin(&st));
+    }
+
+    #[test]
+    fn single_forwards_never_enter_a_pinch_stream() {
+        // v0.3.36: Slint's single-pointer echoes (cancel on
+        // second finger, one-finger up) must not reach
+        // MapLibre while the real multi-touch sequence
+        // forwards — that CANCEL killed pinch in v0.3.35.
+        assert!(single_forward_allowed(false));
+        assert!(!single_forward_allowed(true));
+    }
+
+    #[test]
+    fn delete_session_files_removes_only_that_session() {
+        // v0.3.36 trash delete: room + live files for the
+        // deleted session go, its live state returns for the
+        // server-room delete, other sessions untouched.
+        let dir = std::env::temp_dir().join(format!(
+            "qd-delete-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let room_a = Room::new("DROP-AAAA-AAAA-AAAA".into(), "Lucia".into(), "Jay".into());
+        let room_b = Room::new("DROP-BBBB-BBBB-BBBB".into(), "Lucia".into(), "Jay".into());
+        save_room(&dir, &room_a).unwrap();
+        save_room(&dir, &room_b).unwrap();
+        let mut live = LiveState::new_room();
+        live.version = 3;
+        save_live_state(&dir, &room_a.code, &live).unwrap();
+        assert_eq!(list_sessions(&dir).len(), 2);
+        let returned = delete_session_files(&dir, &room_a.code)
+            .expect("live state returned for server delete");
+        assert_eq!(returned.room_id, live.room_id);
+        assert_eq!(returned.version, 3);
+        let remaining = list_sessions(&dir);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].code, room_b.code);
+        assert!(load_live_state(&dir, &room_a.code).is_none());
+        // Deleting again is a harmless no-op.
+        assert!(delete_session_files(&dir, &room_a.code).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

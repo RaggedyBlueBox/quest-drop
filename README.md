@@ -185,8 +185,38 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.35`
+App name: `Quest Drop` · Version: `0.3.36`
 Min SDK 26 · Target SDK 35
+
+## v0.3.36 — gesture fixes + session trash (Dec 13, 2026)
+
+Yaro's real phone on 0.3.35: double-tap zoom sometimes
+zoomed out briefly then in, pinch felt removed, and a big
+dot sat in the middle of the map. Root causes: (1) two
+zoom owners — MapLibre's native double-tap/quick-zoom
+detectors (fed by forwarded tap pairs) AND Rust's armed
+double-tap/zoom-drag, whose 10px activation read thumb
+drift landing the second tap as drag-down = zoom out.
+Native double-tap/quick-zoom are now disabled; Rust is
+the single owner (monotonic 300ms focal animate), and
+zoom-drag needs a deliberate 28px drag with
+deadzone-compensated scale, settling to the exact whole
+zoom on release. (2) Pinch stream was killed by Slint's
+single-pointer TouchArea cancel forwarded into it; Rust
+now suppresses single-touch forwards while multi-touch
+forwards, and the pure-Java `GestureStream` sanitizer
+recovers from inconsistent streams (leaked UP mid-pinch,
+missing DOWN, stale stream) instead of dropping the
+gesture — sequence-tested on the desktop JVM in the build
+(42 checks; Ramus cannot pinch). (3) The centre target
+ring/dot is removed; pins appear only where dropped.
+Plus: HISTORY rows get a trash icon — confirmation popup
+("Delete this session? Its link will expire..."), delete
+removes the session locally and deletes its live server
+room (offline deletes queue/retry), deleting the current
+session resets fresh, and staying on HISTORY makes bulk
+deleting trash-confirm-repeat. Needs Yaro's phone: pinch
+zooms again, double-tap monotonic, photo-smooth feel.
 
 ## v0.3.35 — zoom crash fix (Dec 13, 2026)
 

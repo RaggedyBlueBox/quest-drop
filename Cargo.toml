@@ -20,7 +20,7 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 
 [package]
 name = "gta-missions"
-version = "0.3.35"
+version = "0.3.36"
 edition = "2021"
 authors = ["RaggedyBlueBox"]
 license = "MIT"
