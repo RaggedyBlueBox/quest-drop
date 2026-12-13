@@ -185,8 +185,56 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.30`
+App name: `Quest Drop` · Version: `0.3.31`
 Min SDK 26 · Target SDK 35
+
+## v0.3.31 — engraved menu dots, one-finger zoom, lightweight (Dec 12, 2026)
+
+The three dots are engraved into the search pill itself (Yaro:
+"I don't like that the three dots are separate from the rounded
+search pill"). One rounded pill: search field on the left, a
+44px inset circle in a deeper shade of the pill's own material
+at the right end, split by a hairline divider, 52px touch
+target inside the pill bounds. Search typing, suggestions and
+focus are untouched — the button covers only reserved space at
+the field's right end. Menu unchanged: OPEN A LINK, HISTORY,
+START A NEW SESSION, MAP day/night, credit.
+
+One-finger zoom, Google Maps style: double-tap and hold the
+second tap, drag up to zoom in, down to zoom out, back toward
+the start to zoom back — continuous, anchored at the tap,
+release commits the nearest zoom step. Plain double-tap still
+zooms in one step; neither drops or moves a pin. Feel still
+needs a real phone to judge.
+
+Dynamic resizing verified on desktop at 360x740, 480x900,
+900x480 landscape and 1280x800 tablet/desktop, day and night:
+pill, menu, attribution, sheet/side-panel and DROP PIN HERE
+reposition cleanly; the existing 250ms geometry watcher
+re-tiles at the new size/scale on rotation and fold/unfold.
+
+Lightweight audit, measured: the 0.3.30 APK was 40.4 MB and
+99.97% two uncompressed native libraries. The manifest already
+extracts native libs at install, so storing them uncompressed
+bought nothing — they are now deflated in the APK. The `rand`
+and `uuid` crates are gone (OsRng, already linked for live-link
+crypto, does both jobs) and `image` is a dev-dependency (only
+the ignored PNG-dump test used it). Everything in the app is
+Rust + Slint; the only non-Rust pieces are the 29-line Android
+activity glue, the hosted link page and the sync Worker, which
+are websites/server by necessity and not part of the app.
+
+Suggested next, not done (trade-offs for Yaro): per-ABI APKs
+or an AAB so phones download only arm64 (~9.4 MB total);
+Slint feature trims in the vendored backend (drop svg /
+image-decoders, est. 0.5-1.5 MB per ABI, needs a device smoke
+test); panic=abort (est. 0.5-1.5 MB per ABI, panics become
+hard crashes with less diagnostics); replace reqwest with ureq
+(est. 0.8-2 MB per ABI, live sync retest); render-margin
+architecture so vector cells rasterize less area (est. 3-6x
+less raster work, touches seam logic, highest runtime payoff);
+one shared HTTP client instead of three; Inter font subsetting
+(saves ~0.5 MB per ABI but non-Latin place names would tofu).
 
 ## v0.3.30 — polish, pairing codes removed, last-pin confirmation (Dec 12, 2026)
 

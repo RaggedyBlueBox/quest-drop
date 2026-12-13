@@ -20,7 +20,7 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 
 [package]
 name = "gta-missions"
-version = "0.3.30"
+version = "0.3.31"
 edition = "2021"
 authors = ["RaggedyBlueBox"]
 license = "MIT"
@@ -39,10 +39,8 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
-rand = "0.9"
 # v0.3.28 live links: end-to-end encrypted room sync.
 # AES-256-GCM (same construction as the hosted page's
 # WebCrypto), HKDF write-token derivation, SHA-256 verifier.
@@ -54,7 +52,6 @@ sha2 = "0.10"
 # no NDK r30 requirement. On desktop the winit backend is used.
 slint = { version = "1.19", features = ["backend-android-activity-06"] }
 reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # v0.3.29 vector map: on-device rendering of OpenFreeMap
 # vector tiles. tiny-skia = antialiased path fill/stroke,
 # ab_glyph = Inter glyph outlines for native-size labels,
@@ -78,6 +75,10 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 # at startup). Android-only; desktop uses OS clipboard tools.
 jni = "0.22"
 ndk-context = "0.1"
+
+# v0.3.31: image is only used by the ignored PNG-dump test.
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 slint-build = "1.19"

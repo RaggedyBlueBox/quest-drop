@@ -26,6 +26,7 @@ use crate::clipboard::copy_text;
 use crate::map::{
     grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
     map_fraction_from_latlon_centred_sized, next_zoom, pan_centre,
+    focal_centre_fraction, one_finger_zoom_scale,
     pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep,
     GestureOutcome, MapGesture, Place, CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON,
     DEFAULT_ZOOM,
@@ -185,6 +186,11 @@ pub struct SharedState {
     /// flight (1.0 = none). The tile layer scales live under
     /// the fingers; the zoom step commits on release.
     pub pinch_live_scale: f32,
+    /// v0.3.31 one-finger double-tap-drag zoom: armed when a
+    /// press lands within the double-tap window near the last
+    /// pin drop; activates once vertical travel passes the tap
+    /// threshold. (start_py, fx, fy, start_zoom, active).
+    pub zoom_drag: Option<(f32, f64, f64, u8, bool)>,
     /// Pin state before the most recent tap-drop, so a
     /// double-tap zoom can put the pin back exactly where it
     /// was — zooming must never move a pin (the first tap of
@@ -432,6 +438,7 @@ impl Default for SharedState {
             gesture: MapGesture::default(),
             press_at: None,
             pinch_live_scale: 1.0,
+            zoom_drag: None,
             pin_before_drop: None,
             pin_label_before_drop: String::new(),
             pin_label_gen: 0,
@@ -2818,13 +2825,37 @@ pub fn run_ui() {
             eprintln!("[hit] map-touch down fx={fx:.3} fy={fy:.3}");
             // v0.3.27: feed the gesture classifier — this press
             // may become a pin ONLY if it stays a clean tap.
-            {
+            let armed = {
                 let mut st = s.lock().unwrap();
                 if st.gesture.down(px as f64, py as f64) {
                     st.press_at = Some(std::time::Instant::now());
                 } else {
                     st.press_at = None;
                 }
+                // v0.3.31: a press inside the double-tap window
+                // near the last drop arms one-finger zoom-drag.
+                // A plain release still zooms one step via
+                // drop-pin-at; a vertical drag zooms
+                // continuously instead (Google Maps style).
+                let armed = match st.last_pin_drop {
+                    Some((when, lfx, lfy)) => is_double_tap(
+                        Some((when, lfx, lfy)),
+                        when.elapsed().as_millis(),
+                        fx as f64,
+                        fy as f64,
+                    ),
+                    None => false,
+                };
+                st.zoom_drag = if armed {
+                    Some((py, fx as f64, fy as f64, st.zoom, false))
+                } else {
+                    None
+                };
+                armed
+            };
+            if let Some(ui) = w.upgrade() {
+                ui.set_map_zoom_drag_armed(armed);
+                ui.set_map_zoom_drag_active(false);
             }
             // v0.3.23: a new press grabs the map — any fling in
             // flight stops at once, and the pan offset clears.
@@ -2838,8 +2869,48 @@ pub fn run_ui() {
     // (dragging out and back is still a pan), cancel poisons.
     {
         let s = state.clone();
+        let w = weak.clone();
         ui.on_map_gesture_moved(move |px, py| {
-            s.lock().unwrap().gesture.moved(px as f64, py as f64);
+            let (scale, activated) = {
+                let mut st = s.lock().unwrap();
+                st.gesture.moved(px as f64, py as f64);
+                match st.zoom_drag {
+                    Some((start_py, fx, fy, start_zoom, was_active)) => {
+                        let dy = py - start_py;
+                        if !was_active && dy.abs() <= 10.0 {
+                            (None, false)
+                        } else {
+                            let first = !was_active;
+                            st.zoom_drag = Some((start_py, fx, fy, start_zoom, true));
+                            if first {
+                                // Zooming never moves a pin: undo
+                                // the first tap's drop, exactly
+                                // like plain double-tap.
+                                st.last_pin_drop = None;
+                                if let Some(prev) = st.pin_before_drop.take() {
+                                    st.pin = prev;
+                                }
+                                st.pin_label_gen += 1;
+                            }
+                            let lo = 2f32.powi(3 - start_zoom as i32).max(0.2);
+                            let hi = 2f32.powi(19 - start_zoom as i32).min(5.0);
+                            let scale = one_finger_zoom_scale(dy).clamp(lo, hi);
+                            st.pinch_live_scale = scale;
+                            (Some(scale), first)
+                        }
+                    }
+                    None => (None, false),
+                }
+            };
+            if let Some(scale) = scale {
+                if let Some(ui) = w.upgrade() {
+                    if activated {
+                        ui.set_map_zoom_drag_active(true);
+                        set_pin_ui(&ui, &s.lock().unwrap());
+                    }
+                    ui.set_pinch_scale(scale);
+                }
+            }
         });
     }
     {
@@ -2867,6 +2938,7 @@ pub fn run_ui() {
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
             let outcome = st.gesture.up(px as f64, py as f64, duration_ms);
+            st.zoom_drag = None;
             eprintln!("[hit] map-pointer-up outcome={outcome:?}");
         });
     }
@@ -3362,6 +3434,42 @@ pub fn run_ui() {
                 st.gesture.pinch_ended();
                 (pinch_target_zoom(start, live), live)
             };
+            animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
+        });
+    }
+    // --- v0.3.31 one-finger zoom-drag release: commit the
+    // nearest whole zoom, anchored at the tap point, animating
+    // from the live scale like pinch release. No pin drops.
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_map_zoom_drag_ended(move || {
+            let (target, live, fx, fy, start_zoom) = {
+                let mut st = s.lock().unwrap();
+                let (_, fx, fy, start_zoom, _) = st.zoom_drag.take().unwrap_or((0.0, 0.5, 0.5, st.zoom, true));
+                let live = st.pinch_live_scale;
+                st.pinch_live_scale = 1.0;
+                (pinch_target_zoom(start_zoom, live), live, fx, fy, start_zoom)
+            };
+            if let Some(ui) = w.upgrade() {
+                ui.set_map_zoom_drag_armed(false);
+                ui.set_map_zoom_drag_active(false);
+            }
+            if target != start_zoom {
+                let eff = 2f64.powi(target as i32 - start_zoom as i32);
+                let mut st = s.lock().unwrap();
+                let (lat, lon) = latlon_from_map_fraction_centred_sized(
+                    st.centre_lat,
+                    st.centre_lon,
+                    st.zoom,
+                    st.map_visible_width_tiles as f64,
+                    st.map_visible_height_tiles as f64,
+                    focal_centre_fraction(fx, eff),
+                    focal_centre_fraction(fy, eff),
+                );
+                st.centre_lat = lat;
+                st.centre_lon = lon;
+            }
             animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
         });
     }

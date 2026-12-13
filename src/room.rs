@@ -23,7 +23,6 @@
 // The generate/validate helpers stay so existing stored rooms
 // and old snapshot links keep working untouched.
 
-use rand::seq::IndexedRandom;
 
 use crate::models::Room;
 
@@ -36,15 +35,24 @@ pub const CODE_PREFIX: &str = "DROP";
 
 /// Generate a fresh internal room code, e.g. `DROP-7K2Q-9XM4-3AB8`.
 pub fn generate_pairing_code() -> String {
-    let mut rng = rand::rng();
-    let mut groups = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let group: String = (0..4)
-            .map(|_| *CODE_ALPHABET.choose(&mut rng).expect("non-empty alphabet") as char)
-            .collect();
-        groups.push(group);
-    }
-    format!("{CODE_PREFIX}-{}", groups.join("-"))
+    // v0.3.31 lightweight: OsRng (already linked via aes-gcm
+    // for live links) instead of the rand crate — one less
+    // dependency tree for twelve characters. Alphabet is 32
+    // chars, so byte & 31 is uniform, no modulo bias.
+    use aes_gcm::aead::rand_core::RngCore;
+    use aes_gcm::aead::OsRng;
+    let mut bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut bytes);
+    let body: String = bytes
+        .iter()
+        .map(|b| CODE_ALPHABET[(b & 31) as usize] as char)
+        .collect();
+    format!(
+        "{CODE_PREFIX}-{}-{}-{}",
+        &body[0..4],
+        &body[4..8],
+        &body[8..12]
+    )
 }
 
 /// Normalise user input: uppercase, trim, collapse spaces to dashes.

@@ -559,6 +559,26 @@ pub fn pinch_target_zoom(start_zoom: u8, scale: f32) -> u8 {
     target.round().clamp(3.0, 19.0) as u8
 }
 
+/// One-finger double-tap-drag zoom scale (v0.3.31, Google
+/// Maps convention): double-tap and HOLD the second tap, then
+/// drag UP to zoom in, DOWN to zoom out; dragging back toward
+/// the start point zooms back. dy_px is finger travel from the
+/// second tap's press point (negative = up). 180px of travel =
+/// one whole zoom step (scale 2.0 / 0.5), so a comfortable
+/// thumb slide covers about two steps either way. Pure,
+/// unit-tested; the target zoom reuses pinch_target_zoom.
+pub fn one_finger_zoom_scale(dy_px: f32) -> f32 {
+    2f32.powf(-dy_px / 180.0).clamp(0.2, 5.0)
+}
+
+/// Focal fraction for an anchored zoom: where the centre must
+/// move to (as a map fraction) so the tapped spot stays under
+/// the finger when the effective scale changes by `scale`
+/// (2.0 = one zoom step in). At scale 1 the centre is unmoved.
+pub fn focal_centre_fraction(f: f64, scale: f64) -> f64 {
+    0.5 + (f - 0.5) / scale
+}
+
 /// One pan step at a zoom level, in degrees. At zoom 15 one step
 /// is one tile's worth of the map — the view visibly moves.
 pub fn pan_step(zoom: u8) -> (f64, f64) {
@@ -971,6 +991,25 @@ mod tests {
         assert_eq!(pinch_target_zoom(19, 4.0), 19, "zoom clamps at the top");
         assert_eq!(pinch_target_zoom(3, 0.25), 3, "zoom clamps at the bottom");
         assert_eq!(pinch_target_zoom(15, 0.0), 15, "a zero/negative scale never panics or jumps");
+    }
+
+    #[test]
+    fn one_finger_zoom_drag_up_in_down_out() {
+        // Google Maps convention: hold second tap, drag up =
+        // zoom in, down = zoom out, back to start = back.
+        assert_eq!(one_finger_zoom_scale(0.0), 1.0);
+        assert!((one_finger_zoom_scale(-180.0) - 2.0).abs() < 0.001, "180px up = one step in");
+        assert!((one_finger_zoom_scale(180.0) - 0.5).abs() < 0.001, "180px down = one step out");
+        assert_eq!(pinch_target_zoom(15, one_finger_zoom_scale(-180.0)), 16);
+        assert_eq!(pinch_target_zoom(15, one_finger_zoom_scale(180.0)), 14);
+        assert_eq!(pinch_target_zoom(15, one_finger_zoom_scale(-40.0)), 15, "small drag stays");
+        assert_eq!(one_finger_zoom_scale(-10000.0), 5.0, "clamped");
+        assert_eq!(one_finger_zoom_scale(10000.0), 0.2, "clamped");
+        // Anchored: tap at fraction 0.75, zoom in one step,
+        // centre moves halfway toward the tap.
+        assert!((focal_centre_fraction(0.75, 2.0) - 0.625).abs() < 1e-9);
+        assert!((focal_centre_fraction(0.75, 1.0) - 0.75).abs() < 1e-9);
+        assert!((focal_centre_fraction(0.5, 4.0) - 0.5).abs() < 1e-9);
     }
 
     #[test]

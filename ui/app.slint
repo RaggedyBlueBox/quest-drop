@@ -646,6 +646,17 @@ component Field inherits Rectangle {
     // Field itself (26px pill) instead of a Field inside a
     // wrapper Rectangle — see the top search bar below.
     in property <length> corner-radius: 12px;
+    // v0.3.31: reserved space at the right end of the field.
+    // Only the top search pill uses it: the three-dots menu
+    // button is engraved INTO the pill's right end (Yaro:
+    // "they should be like engraved into the search pill
+    // itself"), so the placeholder/typed text stops before
+    // the inset button instead of running under it. The
+    // button itself is a SIBLING overlay, never a TouchArea
+    // inside the Field (0.3.13/0.3.14 lesson) — it only
+    // covers the reserved inset, so every search tap still
+    // lands on the TextInput directly.
+    in property <length> trailing-inset: 0px;
     // v0.3.14: the 0.3.13 fallback focus TouchArea is DELETED.
     // Ramus 0.3.13 (session 204dcdfc, Dec 10, 2026): the top
     // search took NO input at all after it was added — centre
@@ -719,7 +730,7 @@ component Field inherits Rectangle {
     Text {
         x: 14px;
         y: 0px;
-        width: parent.width - 28px;
+        width: parent.width - 28px - root.trailing-inset;
         height: parent.height;
         text: root.placeholder;
         color: Theme.muted;
@@ -730,7 +741,7 @@ component Field inherits Rectangle {
     ti := TextInput {
         x: 14px;
         y: 0px;
-        width: parent.width - 28px;
+        width: parent.width - 28px - root.trailing-inset;
         height: parent.height;
         text <=> root.value;
         color: Theme.text;
@@ -920,7 +931,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.30";
+    in property <string> app-version: "0.3.31";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1130,6 +1141,12 @@ export component AppWindow inherits Window {
     in-out property <length> map-press-y: 0px;
     in-out property <bool> map-gesture-invalid: false;
     in-out property <bool> pinch-active: false;
+    // v0.3.31 one-finger double-tap-drag zoom (Google Maps):
+    // Rust arms this when a press lands in the double-tap
+    // window; while armed, moves zoom instead of panning.
+    // Plain release = double-tap zoom one step, as before.
+    in-out property <bool> map-zoom-drag-armed: false;
+    in-out property <bool> map-zoom-drag-active: false;
 
     // --- sheet drag state (v0.3.22): Yaro, on his real phone:
     // "the pop-up thingy at the bottom you can't drag it up or
@@ -1389,6 +1406,8 @@ export component AppWindow inherits Window {
     callback pinch-started();
     callback pinch-updated(float);
     callback pinch-ended();
+    // v0.3.31: one-finger zoom-drag release (commit zoom).
+    callback map-zoom-drag-ended();
     // v0.3.3: tap the tile-load failure state to retry the
     // failed tiles (resets the retry budget, re-fetches).
     callback retry-tiles();
@@ -2003,7 +2022,10 @@ export component AppWindow inherits Window {
                                     root.map-dragging = false;
                                 }
                             } else if (event.kind == PointerEventKind.up) {
-                                if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
+                                if (root.map-zoom-drag-active) {
+                                    root.map-zoom-drag-ended();
+                                    root.map-pointer-up(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                } else if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
                                     if (!root.map-dragging
                                         && map-touch.mouse-x - root.map-press-x <= 10px
                                         && root.map-press-x - map-touch.mouse-x <= 10px
@@ -2045,13 +2067,16 @@ export component AppWindow inherits Window {
                                 root.map-press-active = false;
                                 root.map-dragging = false;
                                 root.map-gesture-invalid = true;
+                                root.map-zoom-drag-armed = false;
+                                root.map-zoom-drag-active = false;
+                                root.pinch-scale = 1.0;
                                 root.map-gesture-cancel();
                             }
                         }
                         moved => {
                             if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
                                 root.map-gesture-moved(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
-                                if (map-touch.mouse-x - root.map-press-x > 10px || root.map-press-x - map-touch.mouse-x > 10px || map-touch.mouse-y - root.map-press-y > 10px || root.map-press-y - map-touch.mouse-y > 10px) {
+                                if (!root.map-zoom-drag-armed && (map-touch.mouse-x - root.map-press-x > 10px || root.map-press-x - map-touch.mouse-x > 10px || map-touch.mouse-y - root.map-press-y > 10px || root.map-press-y - map-touch.mouse-y > 10px)) {
                                     root.map-dragging = true;
                                 }
                                 if (root.map-dragging) {
@@ -3149,10 +3174,13 @@ export component AppWindow inherits Window {
             top-search := Field {
                 x: 16px;
                 y: root.pill-y;
-                // v0.3.25: 64px narrower — the three-dots menu
-                // button (52px + 12px gap) sits in the corner
-                // beside the pill.
-                width: root.wide ? parent.width - 440px - 96px : parent.width - 96px;
+                // v0.3.31: the pill spans the full width again
+                // (16px margins) and the three-dots button is
+                // engraved into its right end — see the inset
+                // button below. trailing-inset reserves the
+                // button's 52px so text never runs under it.
+                width: root.wide ? parent.width - 440px - 32px : parent.width - 32px;
+                trailing-inset: 52px;
                 corner-radius: 26px;
                 placeholder: "Search for a place...";
                 value <=> root.location-query;
@@ -3175,7 +3203,7 @@ export component AppWindow inherits Window {
             if root.show-suggestions: Rectangle {
                 x: 16px;
                 y: root.pill-y + 60px;
-                width: root.wide ? parent.width - 440px - 96px : parent.width - 96px;
+                width: root.wide ? parent.width - 440px - 32px : parent.width - 32px;
                 border-radius: 26px;
                 clip: true;
                 background: Theme.surface;
@@ -3205,33 +3233,55 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            // ---- v0.3.25 three-dots menu button + menu ----
-            // Yaro: "a three dots button in the corner where
-            // the search pill is... click on it and it's like
-            // the other button from the home screen". The menu
-            // holds COMING BACK (the rejoin flow, unchanged)
-            // plus the credit + version that used to live on
-            // the start screen. Dots are drawn shapes, not a
-            // glyph (no tofu risk). Declared after the pill and
-            // dropdown so it paints above the map and sheet.
+            // ---- v0.3.31 three-dots engraved into the pill ----
+            // Yaro: "I don't like that the three dots are
+            // separate from the rounded search pill. I feel
+            // like they should be like engraved into the
+            // search pill itself." So there is ONE rounded
+            // pill: search field on the left, and at its
+            // right end a 44px inset circle in a slightly
+            // deeper shade of the pill's own material, split
+            // from the field by a hairline divider — carved
+            // into the same surface, not a second button
+            // floating beside it. The 52px touch target sits
+            // inside the pill bounds (44px circle + 4px
+            // breathing room each side) and covers only the
+            // Field's reserved trailing-inset, so search
+            // taps/typing/focus are untouched. Dots are drawn
+            // shapes, not a glyph (no tofu risk). Declared
+            // after the pill and dropdown so it paints above
+            // the map and sheet; menu drops from the pill's
+            // right edge, same as before.
             Rectangle {
-                x: root.wide ? parent.width - 508px : parent.width - 68px;
-                y: root.pill-y;
-                width: 52px;
-                height: 52px;
-                border-radius: 26px;
-                background: dots-touch.pressed ? #1d2537 : Theme.surface;
+                // hairline divider between field and button
+                x: root.wide ? parent.width - 440px - 68px : parent.width - 68px;
+                y: root.pill-y + 10px;
+                width: 1px;
+                height: 32px;
+                background: Theme.border;
+            }
+            Rectangle {
+                x: root.wide ? parent.width - 440px - 64px : parent.width - 64px;
+                y: root.pill-y + 4px;
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                background: dots-touch.pressed ? Theme.pink-deep : #11182b;
                 border-width: 1px;
                 border-color: Theme.border;
                 for i in 3: Rectangle {
-                    x: parent.width / 2 - 3px;
-                    y: 14px + i * 9px;
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
+                    x: parent.width / 2 - 2.5px;
+                    y: 11px + i * 8.5px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
                     background: Theme.text;
                 }
                 dots-touch := TouchArea {
+                    x: -4px;
+                    y: -4px;
+                    width: 52px;
+                    height: 52px;
                     clicked => { root.menu-open = !root.menu-open; }
                 }
             }
