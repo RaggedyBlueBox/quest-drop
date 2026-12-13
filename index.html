@@ -4,10 +4,13 @@
      Privacy: the room payload stays in the URL fragment, so it is never
      sent to the host or any server. This page makes zero external
      requests (no analytics, no tracking, no external fonts/scripts/
-     images), decodes the payload locally, renders the quests, and
-     offers a button that opens the same payload in the app. Anyone
-     with the full link can open it; there is no listing of quests
-     anywhere and nothing about a quest is stored server-side. -->
+     images, and NO map tile servers — the mini-map is a schematic
+     drawn from the pins' own coordinates, so the area never leaks to
+     a tile host), decodes the payload locally, renders every pin on
+     the mini-map with its description, and offers a button that
+     opens the same payload in the app. Anyone with the full link can
+     open it; there is no listing of quests anywhere and nothing
+     about a quest is stored server-side. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -20,11 +23,31 @@
   main { max-width: 560px; margin: 0 auto; padding: 32px 20px 48px; }
   h1 { font-size: 34px; letter-spacing: .04em; margin: 0 0 4px; }
   h1 span { color:#ff4d9d; }
-  .sub { color:#aab; margin: 0 0 24px; }
+  .sub { color:#aab; margin: 0 0 20px; }
+  /* Schematic mini-map: Vice City pink/purple, drawn with CSS
+     gradients only — no tiles, no images, no requests. */
+  .minimap { position:relative; height:300px; border-radius:20px; overflow:hidden;
+    border:1px solid #3a2a55; margin:0 0 20px;
+    background:
+      repeating-linear-gradient(0deg, rgba(255,255,255,.07) 0 1px, transparent 1px 36px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,.07) 0 1px, transparent 1px 36px),
+      radial-gradient(120% 90% at 85% 10%, rgba(46,230,200,.35), transparent 55%),
+      radial-gradient(100% 80% at 10% 90%, rgba(255,46,126,.45), transparent 60%),
+      linear-gradient(160deg, #2a1450 0%, #571b63 45%, #8e1e63 75%, #c2185b 100%); }
+  .minimap .road { position:absolute; background:rgba(255,214,236,.35); border-radius:999px; }
+  .pin { position:absolute; width:30px; height:30px; margin:-38px 0 0 -15px;
+    border-radius:50% 50% 50% 4px; transform:rotate(-45deg);
+    border:2px solid #fff; box-shadow:0 4px 14px rgba(0,0,0,.45);
+    display:flex; align-items:center; justify-content:center; }
+  .pin b { transform:rotate(45deg); font-size:14px; line-height:1; color:#fff; }
+  .pin.done { opacity:.5; }
   .quest { background:#161b30; border:1px solid #262e4d; border-radius:16px; padding:16px; margin:0 0 12px; }
   .quest h2 { font-size:19px; margin:0 0 6px; }
   .quest p { color:#cdd3ea; margin:0 0 8px; }
   .meta { color:#ff8fbf; font-size:13px; text-transform:uppercase; letter-spacing:.06em; }
+  .num { display:inline-flex; align-items:center; justify-content:center;
+    width:22px; height:22px; border-radius:50%; color:#fff; font-weight:700;
+    font-size:13px; margin-right:8px; vertical-align:-5px; }
   .done { opacity:.55; }
   a.open { display:block; text-align:center; background:#ff4d9d; color:#fff; font-weight:700;
            text-decoration:none; border-radius:999px; padding:16px; margin:24px 0 12px; }
@@ -36,17 +59,27 @@
 <main>
   <h1>QUEST <span>DROP</span></h1>
   <p class="sub" id="sub">Write the mission, drop a pin, and share it.</p>
+  <div class="minimap" id="minimap" style="display:none"></div>
   <div id="quests"></div>
   <a class="open" id="open" href="#">Open in Quest Drop</a>
-  <p class="note" id="note">No app yet? The quests above are the whole mission. Nothing here was uploaded, the link itself carries them.</p>
+  <p class="note" id="note">No app yet? The pins and quests above are the whole mission. Nothing here was uploaded, the link itself carries them.</p>
   <footer>Created by RaggedyBlueBox. Unofficial and fan-made, not affiliated with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.</footer>
 </main>
 <script>
 (function () {
+  var COLORS = { Errands:"#f5a623", Fitness:"#34c759", Driving:"#2f9dff",
+    Shopping:"#8e6bff", Food:"#ff6b2c", Dates:"#ff2e7e", Gifts:"#12b5a5", Home:"#7c8db0" };
   var frag = location.hash.replace(/^#/, "");
   var open = document.getElementById("open");
   if (!frag) { document.getElementById("sub").textContent = "This link is missing its quest."; open.style.display = "none"; return; }
   open.href = "questdrop://r#" + frag;
+  // Web-Mercator projection, relative positions only.
+  function project(lat, lon) {
+    var x = (lon + 180) / 360;
+    var s = Math.sin(lat * Math.PI / 180);
+    var y = 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
+    return [x, y];
+  }
   try {
     var b64 = frag.replace(/-/g, "+").replace(/_/g, "/");
     while (b64.length % 4) b64 += "=";
@@ -54,13 +87,64 @@
     var payload = JSON.parse(new TextDecoder().decode(bytes));
     if (payload.v !== 1) throw new Error("version");
     var room = payload.room;
-    document.getElementById("sub").textContent = room.sender_name + " sent " + room.partner_name + " a quest.";
+    var missions = room.missions || [];
+    document.getElementById("sub").textContent =
+      room.sender_name + " sent " + room.partner_name +
+      (missions.length === 1 ? " a quest." : " " + missions.length + " quests.");
+
+    // Mini-map with ALL pins, positioned by their coordinates.
+    var pinned = missions.filter(function (m) {
+      return typeof m.lat === "number" && typeof m.lon === "number";
+    });
+    if (pinned.length) {
+      var map = document.getElementById("minimap");
+      map.style.display = "block";
+      // Decorative schematic roads (pure CSS shapes).
+      [[-10, 62, 120, 7, -8], [30, -10, 7, 120, 12], [-10, 30, 120, 5, 4]].forEach(function (r) {
+        var road = document.createElement("div");
+        road.className = "road";
+        road.style.left = r[0] + "%"; road.style.top = r[1] + "%";
+        road.style.width = r[2] + "%"; road.style.height = r[3] + "px";
+        road.style.transform = "rotate(" + r[4] + "deg)";
+        map.appendChild(road);
+      });
+      var pts = pinned.map(function (m) { return project(m.lat, m.lon); });
+      var xs = pts.map(function (p) { return p[0]; });
+      var ys = pts.map(function (p) { return p[1]; });
+      var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
+      var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
+      // Pad the bounds so edge pins are not clipped; a single
+      // pin (or identical pins) lands dead centre.
+      var padX = Math.max((maxX - minX) * 0.25, 0.00002);
+      var padY = Math.max((maxY - minY) * 0.25, 0.00002);
+      minX -= padX; maxX += padX; minY -= padY; maxY += padY;
+      pinned.forEach(function (m, i) {
+        var p = pts[i];
+        var pin = document.createElement("div");
+        pin.className = "pin" + (m.done ? " done" : "");
+        pin.style.left = ((p[0] - minX) / (maxX - minX) * 100) + "%";
+        pin.style.top = ((p[1] - minY) / (maxY - minY) * 100) + "%";
+        pin.style.background = COLORS[m.quest_type] || "#ff2e7e";
+        var num = document.createElement("b");
+        num.textContent = String(missions.indexOf(m) + 1);
+        pin.appendChild(num);
+        map.appendChild(pin);
+      });
+    }
+
+    // Every pin's description, numbered to match the mini-map.
     var box = document.getElementById("quests");
-    room.missions.forEach(function (m) {
+    missions.forEach(function (m, i) {
       var card = document.createElement("section");
       card.className = "quest" + (m.done ? " done" : "");
       var meta = document.createElement("div"); meta.className = "meta";
-      meta.textContent = m.quest_type + " · " + m.reward_hearts + (m.reward_hearts === 1 ? " heart" : " hearts") + (m.done ? " · done" : "");
+      var badge = document.createElement("span"); badge.className = "num";
+      badge.style.background = COLORS[m.quest_type] || "#ff2e7e";
+      badge.textContent = String(i + 1);
+      meta.appendChild(badge);
+      meta.appendChild(document.createTextNode(
+        m.quest_type + " · " + m.reward_hearts +
+        (m.reward_hearts === 1 ? " heart" : " hearts") + (m.done ? " · done" : "")));
       var h = document.createElement("h2"); h.textContent = m.title;
       card.appendChild(meta); card.appendChild(h);
       if (m.details) { var p = document.createElement("p"); p.textContent = m.details; card.appendChild(p); }
