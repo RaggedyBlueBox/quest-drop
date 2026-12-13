@@ -897,6 +897,10 @@ export component AppWindow inherits Window {
     in-out property <int> screen: 2;
     // v0.3.25 three-dots menu open state.
     in-out property <bool> menu-open: false;
+    // v0.3.29 vector map theme: true = neon night (lead,
+    // first-run default), false = Vice City day. Rust owns the
+    // choice, persists it, and re-renders cells on toggle.
+    in-out property <bool> map-night: true;
     // v0.3.0 bottom sheet: false = collapsed (handle + summary
     // over the map), true = expanded (full form slides up over
     // the map). On wide screens the sheet is a right side panel.
@@ -906,7 +910,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.28";
+    in property <string> app-version: "0.3.29";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1390,6 +1394,8 @@ export component AppWindow inherits Window {
     callback open-history();
     callback resume-session(string);
     callback start-new-session();
+    // v0.3.29 day/night map toggle (three-dots menu).
+    callback toggle-map-theme();
     callback leave-room();
     callback pick-photo();
 
@@ -1736,7 +1742,7 @@ export component AppWindow inherits Window {
             map-rect := Rectangle {
                 width: parent.width;
                 height: parent.height;
-                background: Theme.map-bg;
+                background: root.map-night ? #261642 : #ffcde2;
                 clip: true;
                 // v0.3.6: the map is a TILE MODEL, not nine
                 // fixed properties. Each tile is drawn SQUARE at
@@ -1781,6 +1787,26 @@ export component AppWindow inherits Window {
                     height: root.map-tile-px;
                     image-fit: fill;
                     opacity: root.tiles-b-opacity;
+                }
+                // v0.3.29 map attribution, always visible on the
+                // map (OpenFreeMap terms): vector data credit.
+                Rectangle {
+                    x: 12px;
+                    y: root.pill-y + 60px;
+                    width: 292px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: root.map-night ? #180c30b3 : #fff0f8b3;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "OpenFreeMap (c) OpenMapTiles, data (c) OpenStreetMap";
+                        color: root.map-night ? #ffd6f0 : #40145a;
+                        font-size: 10px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
                     // v0.3.3 failure state: when the auto-retry
                     // budget is spent with tiles still missing,
@@ -2463,7 +2489,7 @@ export component AppWindow inherits Window {
                     // the first scroll item now.
 
                     Text {
-                        text: "Map data (c) OpenStreetMap contributors. Tap anywhere on the map to drop a pin, or use DROP PIN HERE. Drag to move, pinch or double-tap to zoom.";
+                        text: "Map data: OpenFreeMap (c) OpenMapTiles, data (c) OpenStreetMap contributors. Tap anywhere on the map to drop a pin, or use DROP PIN HERE. Drag to move, pinch or double-tap to zoom.";
                         color: Theme.muted;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -3220,7 +3246,7 @@ export component AppWindow inherits Window {
                 x: root.wide ? parent.width - 696px : parent.width - 256px;
                 y: root.pill-y + 60px;
                 width: 240px;
-                height: 344px;
+                height: 400px;
                 border-radius: 20px;
                 clip: true;
                 background: Theme.surface;
@@ -3297,6 +3323,28 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
+                    // v0.3.29 day/night toggle: both styles are
+                    // built, night is the lead. The row names
+                    // the CURRENT theme; tap switches.
+                    Rectangle {
+                        height: 52px;
+                        border-radius: 14px;
+                        background: menu-theme-touch.pressed ? #1d2537 : Theme.surface;
+                        menu-theme-touch := TouchArea {
+                            clicked => { root.toggle-map-theme(); }
+                        }
+                        Text {
+                            x: 14px;
+                            y: 0px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: root.map-night ? "MAP: NIGHT" : "MAP: DAY";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
                     Rectangle { height: 1px; background: Theme.border; }
                     Text {
                         text: "Created by RaggedyBlueBox";
@@ -3319,7 +3367,7 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center;
                     }
                     Text {
-                        text: "Map data (c) OpenStreetMap contributors.";
+                        text: "Map data: OpenFreeMap (c) OpenMapTiles, data (c) OpenStreetMap contributors.";
                         color: Theme.muted;
                         font-size: 11px;
                         wrap: word-wrap;

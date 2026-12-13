@@ -2,27 +2,23 @@
 // Copyright (c) 2026 RaggedyBlueBox
 // SPDX-License-Identifier: MIT
 //
-// Map helpers. Tiles come from tile.openstreetmap.org — the only
-// keyless tile source used. Place search and reverse-geocoding use
+// Map helpers. The map renders OpenFreeMap vector tiles on-device
+// (src/vector.rs, v0.3.29). Place search and reverse-geocoding use
 // Nominatim (nominatim.openstreetmap.org) with the required User-Agent.
 // Attribution "© OpenStreetMap contributors" is shown under
 // the map in the UI. No Leaflet, no copied map code: tile math and the
 // pin/search logic below are written here from the OSM/Nominatim docs.
 //
-// v0.2.1: CartoDB Positron (basemaps.cartocdn.com/light_all) is GONE.
-// It now requires an API key: every tile it served in the Ramus
-// v0.2.0 test was the "API KEY REQUIRED / carto.com/basemaps/apikey"
-// placeholder image. OSM tiles are vibrant pink-toned in
-// src/tiles.rs (v0.3.0 grade: saturation boosted, light pink tint),
-// so the map still reads as a stylised Vice City-style street map.
-// Verified Dec 10, 2026: GET tile.openstreetmap.org/14/4458/6715.png
-// returns HTTP 200, a real 256x256 PNG. No Rockstar/GTA map art
-// is used. Please respect the tile usage policies (no bulk downloading).
+// v0.3.29: raster tiles are gone entirely (OSM PNG + grading,
+// Carto before it). Vector geometry + labels are drawn fresh
+// per cell at display resolution; attribution "OpenFreeMap
+// (c) OpenMapTiles, data (c) OpenStreetMap contributors" is
+// shown on the map. No Rockstar/GTA map art is used.
 
 use serde::Deserialize;
 
 /// Required Nominatim User-Agent. Identifies the app and its author.
-pub const USER_AGENT: &str = "QuestDrop/0.3.28 (RaggedyBlueBox)";
+pub const USER_AGENT: &str = "QuestDrop/0.3.29 (RaggedyBlueBox)";
 
 /// Top search bar geometry, in Slint logical px (phone layout).
 /// v0.3.10: the 0.3.9 fix for the dead top edge did NOT land
@@ -195,16 +191,10 @@ pub const DEFAULT_LAT: f64 = 25.7907;
 pub const DEFAULT_LON: f64 = -80.1300;
 pub const DEFAULT_ZOOM: u8 = 15;
 
-/// Tile URL for zoom/x/y: plain OpenStreetMap, keyless.
-/// v0.2.1: this IS the tile source now, not a fallback.
-pub fn tile_url(zoom: u8, x: u32, y: u32) -> String {
-    format!("https://tile.openstreetmap.org/{zoom}/{x}/{y}.png")
-}
-
-/// Alias kept for callers that used the old name; identical to tile_url.
-pub fn osm_tile_url(zoom: u8, x: u32, y: u32) -> String {
-    tile_url(zoom, x, y)
-}
+// v0.3.29: no raster tile URL exists any more. The map renders
+// OpenFreeMap VECTOR tiles on-device (src/vector.rs); the old
+// tile.openstreetmap.org PNG source and its colour grading are
+// gone, per Yaro's no-shortcuts direction.
 
 /// Convert latitude/longitude to OSM tile coordinates at a zoom level.
 pub fn latlon_to_tile(lat: f64, lon: f64, zoom: u8) -> (u32, u32) {
@@ -863,25 +853,14 @@ mod tests {
         // The tile corner is within one tile of the point at zoom 14.
         assert!((lat - DEFAULT_LAT).abs() < 0.02);
         assert!((lon - DEFAULT_LON).abs() < 0.02);
-        assert_eq!(
-            tile_url(14, x, y),
-            format!("https://tile.openstreetmap.org/14/{x}/{y}.png")
-        );
-        assert_eq!(
-            osm_tile_url(14, x, y),
-            format!("https://tile.openstreetmap.org/14/{x}/{y}.png")
-        );
     }
 
     #[test]
-    fn tile_url_is_keyless_osm() {
-        // v0.2.1: no Carto, no API key, no query string at all.
-        let url = tile_url(14, 4458, 6715);
-        assert!(url.starts_with("https://tile.openstreetmap.org/14/4458/6715.png"));
-        assert!(!url.contains("cartocdn"), "tile URL must not use Carto: {url}");
-        assert!(!url.contains("apikey"), "tile URL must not need an API key: {url}");
-        assert!(!url.contains('?'), "tile URL must have no query string: {url}");
-        assert!(!url.contains("key"), "tile URL must not mention a key: {url}");
+    fn vector_source_is_keyless_openfreemap() {
+        // v0.3.29: vector tiles, no key, no raster host.
+        let url = crate::vector::vector_tile_url(crate::vector::FALLBACK_TEMPLATE, 14, 4545, 6976);
+        assert_eq!(url, "https://tiles.openfreemap.org/planet/20261122_124456_pt/14/4545/6976.pbf");
+        assert!(!url.contains("apikey") && !url.contains('?'));
     }
 
     #[test]

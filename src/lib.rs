@@ -23,6 +23,7 @@ pub mod room;
 pub mod share;
 pub mod storage;
 pub mod tiles;
+pub mod vector;
 
 slint::include_modules!();
 

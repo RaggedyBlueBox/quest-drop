@@ -12,8 +12,12 @@
 // What lives on disk (all under the app-private data dir — Android
 // internal storage, or $QUEST_DROP_DATA_DIR / ./quest-drop-data on
 // desktop — so it survives the app being closed and reopened):
-//   cache/tiles/<z>/<x>/<y>.png   raw tile PNG bytes, 2400-file /
-//                                 48MB cap (v0.3.25 smart cache)
+//   cache/vector/<z>/<x>/<y>.pbf  raw OpenFreeMap vector tile
+//                                 bytes, 1600-file / 48MB cap
+//                                 (v0.3.29 vector map; ambient
+//                                 cache of viewed tiles only)
+//   cache/vector-template.json    discovered tile URL template
+//   cache/map-theme.txt           day/night choice (v0.3.29)
 //   cache/last-view.json          {lat, lon, zoom} of the last view
 //   cache/reverse.json            reverse-geocode labels, keyed by
 //                                 lat,lon rounded to 5 decimals
@@ -40,11 +44,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::map::{latlon_to_tile, reverse_geocode_blocking, search_places_blocking, Place};
 use crate::storage::default_data_dir;
 
-/// Max tile files kept on disk. v0.3.25: 600 -> 2400 because a
-/// supersampled display cell caches FOUR zoom+1 child tiles, so
-/// 600 files was only ~150 sharp cells. 2400 x ~15KB ≈ 36MB,
-/// with a hard byte cap below as the real bound.
-pub const MAX_DISK_TILES: usize = 2400;
+/// Max vector tile files kept on disk (v0.3.29). A z14 city
+/// tile is ~80-200KB of .pbf, so the byte cap below is the real
+/// bound; the file cap keeps directory scans cheap. Ambient
+/// cache of viewed tiles only — OpenFreeMap offline guidance
+/// (3,000 tiles / 50MB per download) is respected by never
+/// bulk-prefetching beyond the visible ring.
+pub const MAX_DISK_TILES: usize = 1600;
 /// Hard byte cap for the tile cache (~48MB).
 pub const MAX_DISK_TILE_BYTES: u64 = 48 * 1024 * 1024;
 /// Max reverse-geocode labels kept.
@@ -59,7 +65,7 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn tiles_dir() -> PathBuf {
-    cache_dir().join("tiles")
+    cache_dir().join("vector")
 }
 
 fn now_secs() -> u64 {
@@ -69,7 +75,7 @@ fn now_secs() -> u64 {
 // ---------------------------------------------------------------- tiles
 
 fn tile_path(zoom: u8, x: u32, y: u32) -> PathBuf {
-    tiles_dir().join(zoom.to_string()).join(x.to_string()).join(format!("{y}.png"))
+    tiles_dir().join(zoom.to_string()).join(x.to_string()).join(format!("{y}.pbf"))
 }
 
 /// Load one tile's raw PNG bytes from the disk cache, if present.
@@ -78,7 +84,7 @@ fn tile_path(zoom: u8, x: u32, y: u32) -> PathBuf {
 /// USED, not oldest-written — the old code never touched mtime on
 /// a hit, so a place visited every day could still be evicted
 /// ahead of a place visited once yesterday.
-pub fn load_tile_bytes(zoom: u8, x: u32, y: u32) -> Option<Vec<u8>> {
+pub fn load_vector_bytes(zoom: u8, x: u32, y: u32) -> Option<Vec<u8>> {
     let path = tile_path(zoom, x, y);
     let bytes = std::fs::read(&path).ok()?;
     if let Ok(meta) = std::fs::metadata(&path) {
@@ -98,7 +104,7 @@ pub fn load_tile_bytes(zoom: u8, x: u32, y: u32) -> Option<Vec<u8>> {
 }
 
 /// Remove one cached tile (corrupt-file cleanup, v0.3.25).
-pub fn remove_tile_bytes(zoom: u8, x: u32, y: u32) {
+pub fn remove_vector_bytes(zoom: u8, x: u32, y: u32) {
     let _ = std::fs::remove_file(tile_path(zoom, x, y));
 }
 
@@ -108,12 +114,12 @@ pub fn remove_tile_bytes(zoom: u8, x: u32, y: u32) {
 /// child-tile writes of a supersampled cell would waste the
 /// fetch workers' time, so it runs at most once a minute (and
 /// once at launch via evict_tiles_now).
-pub fn save_tile_bytes(zoom: u8, x: u32, y: u32, bytes: &[u8]) {
+pub fn save_vector_bytes(zoom: u8, x: u32, y: u32, bytes: &[u8]) {
     let dir = tiles_dir().join(zoom.to_string()).join(x.to_string());
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join(format!("{y}.png"));
+    let path = dir.join(format!("{y}.pbf"));
     if std::fs::write(&path, bytes).is_err() {
         return;
     }
@@ -137,7 +143,7 @@ fn list_disk_tiles() -> Vec<(u64, u64, PathBuf)> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().map(|e| e == "png").unwrap_or(false) {
+            } else if p.extension().map(|e| e == "pbf").unwrap_or(false) {
                 let meta = e.metadata().ok();
                 let mtime = meta
                     .as_ref()
@@ -161,7 +167,10 @@ fn list_disk_tiles() -> Vec<(u64, u64, PathBuf)> {
 fn pinned_tile_paths() -> HashSet<PathBuf> {
     let mut pinned = HashSet::new();
     let Some(view) = load_last_view() else { return pinned };
-    for zoom in [view.zoom.saturating_sub(1), view.zoom, view.zoom.saturating_add(1).min(19)] {
+    // v0.3.29: vector source zooms cap at 14 — pin the source
+    // tiles the last view renders from, plus one zoom out.
+    let source_zoom = view.zoom.min(crate::vector::SOURCE_MAX_ZOOM);
+    for zoom in [source_zoom.saturating_sub(1), source_zoom] {
         let (cx, cy) = latlon_to_tile(view.lat, view.lon, zoom);
         let max_tile = 2i64.pow(zoom as u32);
         // +-6 x, +-8 y covers the widest tablet grid + ring at
@@ -210,7 +219,7 @@ fn evict_tiles_if_needed() {
 }
 
 /// How many tiles are on disk (diagnostic / tests).
-pub fn disk_tile_count() -> usize {
+pub fn disk_vector_count() -> usize {
     list_disk_tiles().len()
 }
 
@@ -364,6 +373,48 @@ pub fn search_places_cached(query: &str) -> Result<Vec<Place>, String> {
     Ok(results)
 }
 
+// ------------------------------------------------- vector template/theme
+
+fn vector_template_path() -> PathBuf {
+    cache_dir().join("vector-template.json")
+}
+
+/// Discovered OpenFreeMap tile URL template + its age in
+/// seconds, if one was saved. Discovery is at most daily
+/// (vector::tile_template), so the public instance is not
+/// hammered for a string that changes weekly at most.
+pub fn load_vector_template() -> Option<(String, u64)> {
+    let json = std::fs::read_to_string(vector_template_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let template = value.get("template")?.as_str()?.to_string();
+    let saved_at = value.get("saved_at")?.as_u64()?;
+    Some((template, now_secs().saturating_sub(saved_at)))
+}
+
+pub fn save_vector_template(template: &str) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let json = serde_json::json!({ "template": template, "saved_at": now_secs() });
+    let _ = std::fs::write(vector_template_path(), json.to_string());
+}
+
+/// The remembered day/night map choice (v0.3.29). None on
+/// first run — the caller defaults to night, Yaro's lead.
+pub fn load_map_theme() -> Option<crate::vector::MapTheme> {
+    let text = std::fs::read_to_string(cache_dir().join("map-theme.txt")).ok()?;
+    crate::vector::MapTheme::from_name(&text)
+}
+
+pub fn save_map_theme(theme: crate::vector::MapTheme) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("map-theme.txt"), theme.name());
+}
+
 // ------------------------------------------------- in-memory test hooks
 
 /// Last text handed to the OS clipboard (desktop fallback records
@@ -397,13 +448,13 @@ mod tests {
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     #[test]
-    fn tile_disk_cache_round_trips() {
+    fn vector_disk_cache_round_trips() {
         let _g = TEST_LOCK.lock().unwrap();
         let bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
-        save_tile_bytes(15, 12345, 6789, &bytes);
-        assert_eq!(load_tile_bytes(15, 12345, 6789), Some(bytes));
-        assert_eq!(load_tile_bytes(15, 12345, 6790), None);
-        assert_eq!(load_tile_bytes(14, 12345, 6789), None);
+        save_vector_bytes(15, 12345, 6789, &bytes);
+        assert_eq!(load_vector_bytes(15, 12345, 6789), Some(bytes));
+        assert_eq!(load_vector_bytes(15, 12345, 6790), None);
+        assert_eq!(load_vector_bytes(14, 12345, 6789), None);
     }
 
     #[test]
@@ -469,13 +520,13 @@ mod tests {
     #[test]
     fn cache_hit_refreshes_mtime_for_lru() {
         let _g = TEST_LOCK.lock().unwrap();
-        save_tile_bytes(15, 22222, 33333, &[1, 2, 3]);
+        save_vector_bytes(15, 22222, 33333, &[1, 2, 3]);
         let path = tile_path(15, 22222, 33333);
         // Age the file by 2 hours, then a hit must refresh it.
         let old = SystemTime::now() - std::time::Duration::from_secs(7200);
         std::fs::OpenOptions::new().write(true).open(&path).unwrap()
             .set_modified(old).unwrap();
-        assert_eq!(load_tile_bytes(15, 22222, 33333), Some(vec![1, 2, 3]));
+        assert_eq!(load_vector_bytes(15, 22222, 33333), Some(vec![1, 2, 3]));
         let age = std::fs::metadata(&path).unwrap().modified().unwrap()
             .elapsed().unwrap().as_secs();
         assert!(age < 60, "hit should refresh mtime, age={age}s");
@@ -488,16 +539,17 @@ mod tests {
         // and enough newer junk tiles to force eviction by
         // shrinking the caps via direct file writes is not
         // possible (consts), so assert the pin set itself: the
-        // centre tile and its zoom+1 children are pinned, a far
-        // tile is not.
+        // Vector source tiles cap at zoom 14: the pinned set
+        // holds the z14 source tile under the view and its z13
+        // parent, never display-zoom cells or far tiles.
         save_last_view(25.7617, -80.1918, 15);
         let pinned = pinned_tile_paths();
         let (cx, cy) = latlon_to_tile(25.7617, -80.1918, 15);
-        assert!(pinned.contains(&tile_path(15, cx, cy)));
-        assert!(pinned.contains(&tile_path(16, 2 * cx, 2 * cy)));
         assert!(pinned.contains(&tile_path(14, cx / 2, cy / 2)));
-        assert!(!pinned.contains(&tile_path(15, cx + 100, cy)));
-        assert!(pinned.len() <= 3 * 13 * 17, "pin set stays bounded");
+        assert!(pinned.contains(&tile_path(13, cx / 4, cy / 4)));
+        assert!(!pinned.contains(&tile_path(15, cx, cy)));
+        assert!(!pinned.contains(&tile_path(14, cx / 2 + 100, cy / 2)));
+        assert!(pinned.len() <= 2 * 13 * 17, "pin set stays bounded");
     }
 
     #[test]

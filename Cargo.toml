@@ -20,7 +20,7 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 
 [package]
 name = "gta-missions"
-version = "0.3.28"
+version = "0.3.29"
 edition = "2021"
 authors = ["RaggedyBlueBox"]
 license = "MIT"
@@ -55,6 +55,14 @@ sha2 = "0.10"
 slint = { version = "1.19", features = ["backend-android-activity-06"] }
 reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# v0.3.29 vector map: on-device rendering of OpenFreeMap
+# vector tiles. tiny-skia = antialiased path fill/stroke,
+# ab_glyph = Inter glyph outlines for native-size labels,
+# flate2 = gzip-wrapped .pbf. All pure Rust, all already in
+# the lockfile as Slint transitives.
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+flate2 = "1"
 
 # v0.3.12: the app registers the BACK fallback
 # (i_slint_backend_android_activity::set_back_fallback) in

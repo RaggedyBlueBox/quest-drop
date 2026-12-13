@@ -41,16 +41,21 @@ original code, CSS, images, or assets were fetched or copied.
 - **Quest ideas** — 8 preset pills (Flowers, Coffee, Dessert,
   Dinner, Date night, Pick her up, Groceries, Walk). Tapping one
   fills the quest, details, type, and reward.
-- **Map** — real OpenStreetMap tiles, rendered by our own tile-grid
-  code (no Leaflet, no copied map code), pastel-graded in Rust to
-  a Vice City-style look. The map is the star: it fills the whole
+- **Map** — a real vector map (v0.3.29): OpenFreeMap vector tiles
+  decoded and drawn on-device in Rust (no Leaflet, no WebView, no
+  copied map code) in an original Vice City style, with a day +
+  night toggle in the three-dots menu (night first, choice
+  remembered). Street names are drawn as glyph outlines at native
+  size, so they stay crisp and readable at every zoom. The map is
+  the star: it fills the whole
   creator screen, edge-to-edge to the top. **Tap anywhere on it to
   drop a manual pin** at that exact spot, drag to pan, pinch or
   double-tap to zoom (no zoom buttons — the top bar is gone in
   v0.3.8), then `DROP PIN HERE` at the centre. The pin
   reverse-geocodes to a place label (e.g. "1491 Lincoln Terrace").
   Default view is the Miami Beach / Venetian Islands area.
-  Attribution: © OpenStreetMap contributors.
+  Attribution: OpenFreeMap © OpenMapTiles, data © OpenStreetMap
+  contributors (shown on the map).
 - **Persistent multi-pin room** (v0.3.27) — every quest pin
   stays on the map, all visible at once; add another pin and
   another. The room/link identity persists while at least one
@@ -169,8 +174,38 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.26`
+App name: `Quest Drop` · Version: `0.3.29`
 Min SDK 26 · Target SDK 35
+
+## v0.3.29 — straight vector map, day + night (Dec 12, 2026)
+
+Yaro's call after the style samples: go straight vector, no easy
+shortcuts, no raster-remap fallback. Both serious routes were
+spiked with proof-of-life — MapLibre Native MapView embedded in
+the manual build (packaging proven, +25 MB, compositing under
+Slint unproven without a device round) and an on-device Rust
+vector renderer in the existing grid. The renderer won for this
+build: same verified gestures/pins/sessions/live links, no APK
+growth, labels as crisp as the prototype samples. Full evidence
+and honest limits: [`docs/vector-map.md`](docs/vector-map.md).
+
+What changed: OpenFreeMap vector tiles (free, keyless) decoded
+and drawn on-device in Rust (`src/vector.rs`) — water, land,
+parks, buildings, road hierarchy with glow/casing, place/road/
+water/POI labels rotated along roads with halos, collision and
+same-name dedupe. Day and night styles both built; night is the
+first-run default, `MAP: NIGHT` / `MAP: DAY` in the three-dots
+menu switches, and the choice is remembered. Attribution is
+always visible on the map: OpenFreeMap © OpenMapTiles, data ©
+OpenStreetMap. Caching is ambient-only (viewed source tiles,
+LRU, 1600 files / 48 MB caps, max 4 parallel fetches, unique
+User-Agent, TileJSON template discovery at most daily).
+
+Honest limits: vector source stops at zoom 14, so deeper zooms
+overzoom crisply without new street detail; label placement is
+simpler than MapLibre's (no curved labels); POI labels limited;
+house numbers omitted. Real-phone pinch feel, pan smoothness,
+and style judgement still need Yaro's phone.
 
 ## v0.3.27 — pin only on a clean tap, live pinch, persistent multi-pin room, Vice City grade, hosted mini-map (Dec 12, 2026)
 

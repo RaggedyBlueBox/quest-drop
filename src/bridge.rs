@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
 
 use crate::cache::{
-    evict_tiles_now, load_last_view, reverse_geocode_cached, save_last_view,
-    search_places_cached,
+    evict_tiles_now, load_last_view, load_map_theme, reverse_geocode_cached,
+    save_last_view, save_map_theme, search_places_cached,
 };
 use crate::deeplink::{current_intent_uri, room_from_intent_uri};
 use crate::live::{
@@ -36,10 +36,10 @@ use crate::room::{create_room, rejoin_code};
 use crate::share::{decode_share_link, encode_share_link};
 use crate::storage::{default_data_dir, delete_room, list_sessions, load_room, save_room};
 use crate::tiles::{
-    blank_tile, cached_display_tile, cols_for_width, fetch_display_tile,
-    rows_for_height, supersample_factor, tile_grid_centred_cols,
-    upscale_parent_tile, GradedTile,
+    cached_display_tile, cols_for_width, fetch_display_tile, rows_for_height,
+    tile_grid_centred_cols, upscale_parent_tile, GradedTile,
 };
+use crate::vector::{blank_tile, MapTheme};
 use crate::{AppWindow, MapPin, MapTile, SentQuest, SessionItem};
 
 #[derive(Debug, Clone)]
@@ -64,14 +64,17 @@ pub struct SharedState {
     pub suggestions: Vec<Place>,
     /// Query the last suggestion fetch was for (keystroke guard).
     pub last_suggestion_query: String,
-    /// Tile cache: (zoom, x, y, factor) -> graded display tile,
-    /// so panning or zooming back is instant instead of
-    /// re-fetching. v0.3.25: the supersample factor is part of
-    /// the key — a 256 tile and its 512 composite must never
-    /// collide after a rotation/fold/scale change. Bounded by
-    /// entries AND bytes (see store_tile): a 512 composite is
-    /// ~786KB, so the old 128-entry cap could reach ~100MB.
-    pub tile_cache: HashMap<(u8, u32, u32, u32), GradedTile>,
+    /// v0.3.29 vector map theme (day/night, night lead).
+    pub theme: MapTheme,
+    /// Rendered-cell cache: (zoom, x, y, theme, k-bucket) ->
+    /// vector-rendered cell, so panning or zooming back is
+    /// instant instead of re-rendering. Theme is in the key —
+    /// a night cell must never serve a day view. k-bucket is
+    /// px-per-logical x4 rounded, so a rotation/fold that
+    /// changes tile_px re-renders labels at the right logical
+    /// size instead of reusing a differently-scaled cell.
+    /// Bounded by entries AND bytes (see store_tile).
+    pub tile_cache: HashMap<(u8, u32, u32, u8, u8), GradedTile>,
     /// Bumped on every refresh_tiles call. A tile fetch from an
     /// older refresh is stale and is dropped instead of
     /// overwriting newer tiles.
@@ -113,16 +116,18 @@ pub struct SharedState {
     pub tile_rows: usize,
     /// v0.3.25 dynamic grid: column count for the current window
     /// (5 on phones, more on tablets/foldables), the visible
-    /// width in tiles (win_w / tile_px, no longer always 3),
-    /// and the supersample factor the current display scale
-    /// needs (1 or 2 — see tiles::supersample_factor).
+    /// width in tiles (win_w / tile_px, no longer always 3).
+    /// v0.3.29: cells render at render_px (512) with style
+    /// sizes scaled by px_per_logical = render_px / tile_px,
+    /// so labels keep one readable logical size at any density.
     pub tile_cols: usize,
     pub tile_px: f32,
     pub tile_centre_x_px: f32,
     pub tile_centre_y_px: f32,
     pub map_visible_width_tiles: f32,
     pub map_visible_height_tiles: f32,
-    pub tile_factor: u32,
+    pub render_px: u32,
+    pub px_per_logical: f32,
     /// v0.3.25 small tweak: suppress the next map pin-drop until
     /// this instant. OPEN ROOM fires on press; the finger's
     /// release then lands on the creator map and used to drop or
@@ -413,7 +418,9 @@ impl Default for SharedState {
             tile_centre_y_px: 450.0 - grid_centre_fraction(DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM).1 as f32 * 160.0,
             map_visible_width_tiles: 480.0 / 160.0,
             map_visible_height_tiles: 900.0 / 160.0,
-            tile_factor: 1,
+            theme: MapTheme::Night,
+            render_px: 512,
+            px_per_logical: 512.0 / 160.0,
             suppress_pin_until: None,
             last_intent_uri: None,
             zoom_animating: false,
@@ -475,37 +482,45 @@ pub fn short_details(details: &str) -> String {
     }
 }
 
-/// A cached display tile for a grid cell, if one was fetched
-/// before at this supersample factor.
+/// Cache-key bucket for px-per-logical (x4, rounded).
+pub fn k_bucket(px_per_logical: f32) -> u8 {
+    (px_per_logical * 4.0).round().clamp(1.0, 255.0) as u8
+}
+
+/// A cached rendered cell, if one was rendered before at this
+/// theme and label scale.
 pub fn cached_tile(
     state: &SharedState,
     zoom: u8,
     x: u32,
     y: u32,
-    factor: u32,
+    theme: MapTheme,
+    bucket: u8,
 ) -> Option<GradedTile> {
-    state.tile_cache.get(&(zoom, x, y, factor)).cloned()
+    state.tile_cache.get(&(zoom, x, y, theme.as_u8(), bucket)).cloned()
 }
 
-/// In-memory tile cache bounds (v0.3.25 optimization): at most
-/// 80 entries and ~64MB of pixels, whichever bites first. A 512
-/// composite is ~786KB, so entries alone no longer bound memory.
+/// In-memory cell cache bounds: at most 80 entries and ~64MB
+/// of pixels, whichever bites first. A 512 cell is ~786KB, so
+/// entries alone no longer bound memory.
 pub const MAX_MEMORY_TILES: usize = 80;
 pub const MAX_MEMORY_TILE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Store a fetched tile in the cache, keeping it bounded.
-/// Eviction prefers tiles from OTHER zoom levels / factors first
-/// (the previous view's tiles are the right ones to drop, not
+/// Store a rendered cell in the cache, keeping it bounded.
+/// Eviction prefers cells from OTHER zoom levels / themes first
+/// (the previous view's cells are the right ones to drop, not
 /// the current view's), then anything else.
 pub fn store_tile(
     state: &mut SharedState,
     zoom: u8,
     x: u32,
     y: u32,
-    factor: u32,
+    theme: MapTheme,
+    bucket: u8,
     tile: GradedTile,
 ) {
-    state.tile_cache.insert((zoom, x, y, factor), tile);
+    let key = (zoom, x, y, theme.as_u8(), bucket);
+    state.tile_cache.insert(key, tile);
     loop {
         let bytes: usize = state.tile_cache.values().map(|t| t.pixels.len()).sum();
         if state.tile_cache.len() <= MAX_MEMORY_TILES && bytes <= MAX_MEMORY_TILE_BYTES {
@@ -514,13 +529,13 @@ pub fn store_tile(
         let victim = state
             .tile_cache
             .keys()
-            .find(|(z, _, _, f)| *z != zoom || *f != factor)
+            .find(|(z, _, _, t, _)| *z != zoom || *t != theme.as_u8())
             .cloned()
             .or_else(|| {
                 state
                     .tile_cache
                     .keys()
-                    .find(|k| **k != (zoom, x, y, factor))
+                    .find(|k| **k != key)
                     .cloned()
             });
         match victim {
@@ -574,8 +589,9 @@ fn blank_tile_model(
     cols: usize,
     centre_tile_x: f32,
     centre_tile_y: f32,
+    theme: MapTheme,
 ) -> ModelRc<MapTile> {
-    let blank = blank_tile().to_slint_image();
+    let blank = blank_tile(theme).to_slint_image();
     build_tile_model(vec![blank; cells], tile_px, rows, cols, centre_tile_x, centre_tile_y)
 }
 
@@ -1150,7 +1166,14 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // nothing about how many physical pixels the cell covers.
     let cols = cols_for_width(win_w, tile_px);
     let scale = ui.window().scale_factor();
-    let factor = supersample_factor(tile_px, scale, state.lock().unwrap().zoom);
+    // v0.3.29 vector: every cell renders at 512px from geometry
+    // (at least the physical cell size on high-DPI phones, so
+    // the GPU only scales down), style sizes in logical px
+    // scaled by px_per_logical — labels native-size everywhere.
+    let render_px = 512u32;
+    let px_per_logical = render_px as f32 / tile_px;
+    let bucket = k_bucket(px_per_logical);
+    let theme = state.lock().unwrap().theme;
     // v0.3.15 CENTRED grid: the centre tile's top-left corner
     // in logical px, so the centre lat/lon sits exactly at the
     // screen centre (fractional tile offset included) and the
@@ -1183,7 +1206,8 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         s.tile_centre_y_px = centre_tile_y;
         s.map_visible_width_tiles = visible_width_tiles;
         s.map_visible_height_tiles = visible_height_tiles;
-        s.tile_factor = factor;
+        s.render_px = render_px;
+        s.px_per_logical = px_per_logical;
         (s.centre_lat, s.centre_lon, s.zoom, s.tile_generation, s.zoom_animating)
     };
     let grid = tile_grid_centred_cols(lat, lon, zoom, rows, cols);
@@ -1196,13 +1220,13 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // is logged too, so a future pin/label mismatch can be
     // told apart from a fetch failure at a glance.
     eprintln!(
-        "[tile] refresh zoom={zoom} rows={rows} cols={cols} tile_px={tile_px} scale={scale} factor={factor} win={win_w}x{win_h} cells={cells} centre_frac=({frac_x:.3},{frac_y:.3}) centre_tile=({centre_tile_x:.1},{centre_tile_y:.1}) visible={visible_width_tiles:.2}x{visible_height_tiles:.2}"
+        "[tile] refresh zoom={zoom} rows={rows} cols={cols} tile_px={tile_px} scale={scale} theme={} render={render_px} k={px_per_logical:.2} win={win_w}x{win_h} cells={cells} centre_frac=({frac_x:.3},{frac_y:.3}) centre_tile=({centre_tile_x:.1},{centre_tile_y:.1}) visible={visible_width_tiles:.2}x{visible_height_tiles:.2}", theme.name()
     );
     // Build the target layer's model: cached tiles go up
     // immediately; misses keep the previous image at that cell
     // (or blank when the grid size changed), so a pan never
     // flashes the whole map pink.
-    let blank = blank_tile().to_slint_image();
+    let blank = blank_tile(theme).to_slint_image();
     let old_model = if target_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
     let old_len = old_model.row_count();
     let mut images: Vec<slint::Image> = Vec::with_capacity(cells);
@@ -1210,7 +1234,7 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     for (i, (x, y)) in grid.iter().enumerate() {
         let cached = {
             let s = state.lock().unwrap();
-            cached_tile(&s, zoom, *x, *y, factor)
+            cached_tile(&s, zoom, *x, *y, theme, bucket)
         };
         match cached {
             Some(tile) => images.push(tile.to_slint_image()),
@@ -1230,11 +1254,7 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                 let placeholder = {
                     let s = state.lock().unwrap();
                     if zoom > 0 {
-                        // Parent at the same factor, so a
-                        // supersampled cell's placeholder is a
-                        // 512 quadrant, not a blurry 256.
-                        cached_tile(&s, zoom - 1, x / 2, y / 2, factor)
-                            .or_else(|| cached_tile(&s, zoom - 1, x / 2, y / 2, 1))
+                        cached_tile(&s, zoom - 1, x / 2, y / 2, theme, bucket)
                             .map(|parent| upscale_parent_tile(&parent, *x, *y))
                     } else {
                         None
@@ -1333,8 +1353,8 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
             let Some((i, x, y)) = next else { break };
             // Disk cache first (smart cache): a revisit or
             // relaunch composites from disk with no network.
-            let fetched = cached_display_tile(zoom, x, y, factor)
-                .or_else(|| fetch_display_tile(zoom, x, y, factor));
+            let fetched = cached_display_tile(theme, zoom, x, y, render_px, px_per_logical)
+                .or_else(|| fetch_display_tile(theme, zoom, x, y, render_px, px_per_logical));
             let ok = fetched.is_some();
             // Clone per tile: the worker loop runs many times,
             // and the event-loop closure moves its captures.
@@ -1354,13 +1374,13 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                 let tile = match fetched {
                     Some(t) => {
                         let mut st = s3.lock().unwrap();
-                        store_tile(&mut st, zoom, x, y, factor, t.clone());
+                        store_tile(&mut st, zoom, x, y, theme, bucket, t.clone());
                         t
                     }
                     // A tile that still fails after retries is
                     // shown blank — but NOT cached, so the next
                     // refresh tries the network again.
-                    None => blank_tile(),
+                    None => blank_tile(theme),
                 };
                 // v0.3.15: the swapped-in tile keeps the
                 // centred-grid geometry from state (same
@@ -1922,39 +1942,41 @@ fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, gener
 /// pan to fresh ground always fetched cold. Skipped when the
 /// in-memory cache is already nearly full.
 fn prefetch_tiles(_weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
-    let (lat, lon, zoom, rows, cols, factor) = {
+    let (lat, lon, zoom, rows, cols, theme, render_px, px_per_logical) = {
         let s = state.lock().unwrap();
-        (s.centre_lat, s.centre_lon, s.zoom, s.tile_rows, s.tile_cols, s.tile_factor)
+        (
+            s.centre_lat, s.centre_lon, s.zoom, s.tile_rows, s.tile_cols, s.theme,
+            s.render_px, s.px_per_logical,
+        )
     };
+    let bucket = k_bucket(px_per_logical);
     if state.lock().unwrap().tile_cache.len() > 64 {
         return;
     }
-    // v0.3.25: prefetch DISPLAY tiles at the current factor, so
-    // a pan/zoom lands on sharp composites, not 256 singles that
-    // then have to be replaced. Targets carry their factor.
-    let mut targets: Vec<(u8, u32, u32, u32)> = Vec::new();
-    let add = |targets: &mut Vec<(u8, u32, u32, u32)>, z: u8, x: u32, y: u32, f: u32| {
-        if cached_tile(&state.lock().unwrap(), z, x, y, f).is_none()
-            && !targets.contains(&(z, x, y, f))
+    // v0.3.29: prefetch rendered cells at the current theme, so
+    // a pan/zoom lands on sharp vector cells. Source vector
+    // tiles are shared between cells and cached on disk, so
+    // this stays inside OpenFreeMap ambient-cache guidance.
+    let mut targets: Vec<(u8, u32, u32)> = Vec::new();
+    let add = |targets: &mut Vec<(u8, u32, u32)>, z: u8, x: u32, y: u32| {
+        if cached_tile(&state.lock().unwrap(), z, x, y, theme, bucket).is_none()
+            && !targets.contains(&(z, x, y))
         {
-            targets.push((z, x, y, f));
+            targets.push((z, x, y));
         }
     };
     // Same-zoom ring: one tile out on every side of the current
     // grid (rows+2 x cols+2 covers the ring; current cells are
     // already cached so add() skips them).
     for (x, y) in tile_grid_centred_cols(lat, lon, zoom, rows + 2, cols + 2) {
-        add(&mut targets, zoom, x, y, factor);
+        add(&mut targets, zoom, x, y);
     }
     for z in [zoom.saturating_sub(1), zoom.saturating_add(1)] {
         if z < 3 || z > 19 || z == zoom {
             continue;
         }
-        // The factor a zoom step will need is the same physical
-        // cell size, except zoom 19 can never supersample.
-        let f = if z >= 19 { 1 } else { factor };
         for (x, y) in tile_grid_centred_cols(lat, lon, z, rows, cols) {
-            add(&mut targets, z, x, y, f);
+            add(&mut targets, z, x, y);
         }
     }
     if targets.is_empty() {
@@ -1970,20 +1992,20 @@ fn prefetch_tiles(_weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                 let mut q = q2.lock().unwrap();
                 q.pop_front()
             };
-            let Some((z, x, y, f)) = next else { break };
+            let Some((z, x, y)) = next else { break };
             if s2.lock().unwrap().tile_cache.len() >= MAX_MEMORY_TILES {
                 break;
             }
-            if cached_tile(&s2.lock().unwrap(), z, x, y, f).is_some() {
+            if cached_tile(&s2.lock().unwrap(), z, x, y, theme, bucket).is_some() {
                 continue;
             }
             // Disk first (cached_display_tile), network only on
             // a real miss — prefetch must not re-download what
             // the smart cache already holds.
-            let tile = cached_display_tile(z, x, y, f)
-                .or_else(|| fetch_display_tile(z, x, y, f));
+            let tile = cached_display_tile(theme, z, x, y, render_px, px_per_logical)
+                .or_else(|| fetch_display_tile(theme, z, x, y, render_px, px_per_logical));
             if let Some(tile) = tile {
-                store_tile(&mut s2.lock().unwrap(), z, x, y, f, tile);
+                store_tile(&mut s2.lock().unwrap(), z, x, y, theme, bucket, tile);
             }
         });
     }
@@ -2385,6 +2407,15 @@ pub fn run_ui() {
     let state = Arc::new(Mutex::new(SharedState::default()));
     let weak = ui.as_weak();
 
+    // v0.3.29 vector map theme: remembered choice, night on
+    // first run (Yaro's lead favourite).
+    {
+        let theme = load_map_theme().unwrap_or(MapTheme::Night);
+        state.lock().unwrap().theme = theme;
+        ui.set_map_night(theme == MapTheme::Night);
+        eprintln!("[tile] map theme {}", theme.name());
+    }
+
     // v0.3.23: restore the last view from the disk cache —
     // Google/Apple Maps style: reopening the app returns to
     // exactly where you left off, and the cached tiles for
@@ -2400,45 +2431,12 @@ pub fn run_ui() {
         eprintln!("[tile] restored last view lat={} lon={} zoom={}", view.lat, view.lon, view.zoom);
     }
 
-    // v0.3.23: preload the initial grid's tiles from the disk
-    // cache into the in-memory cache BEFORE the first refresh,
-    // so the first frame is already tiled when the app opens.
-    // v0.3.25: preload ONLY the factor this display needs and
-    // only the visible grid + zoom-1 parents. Preloading both
-    // factors plus the ring was ~274 entries into an 80-entry
-    // byte-bounded cache — eviction threw away the visible
-    // grid itself and the first refresh refetched it. If the
-    // scale is not known yet (Android pre-window), factor 1
-    // preloads and the first sized refresh reads the zoom+1
-    // children straight from disk (no network) instead.
-    {
-        let (lat, lon, zoom) = {
-            let st = state.lock().unwrap();
-            (st.centre_lat, st.centre_lon, st.zoom)
-        };
-        let (win_w, win_h) = logical_window_size(&ui);
-        let tile_px = tile_px_for_window(win_w);
-        let rows = rows_for_height(win_h, tile_px);
-        let cols = cols_for_width(win_w, tile_px);
-        let factor = supersample_factor(tile_px, ui.window().scale_factor(), zoom);
-        let mut preloaded = 0;
-        let preload_grid = |z: u8, count: &mut usize| {
-            for (x, y) in tile_grid_centred_cols(lat, lon, z, rows, cols) {
-                if let Some(tile) = cached_display_tile(z, x, y, factor) {
-                    store_tile(&mut state.lock().unwrap(), z, x, y, factor, tile);
-                    *count += 1;
-                }
-            }
-        };
-        preload_grid(zoom, &mut preloaded);
-        if zoom > 0 {
-            preload_grid(zoom - 1, &mut preloaded);
-        }
-        eprintln!("[tile] preloaded {preloaded} tiles from disk cache (factor {factor})");
-        // v0.3.25 smart cache: one eviction pass at launch
-        // (saves throttle theirs to once a minute).
-        std::thread::spawn(evict_tiles_now);
-    }
+    // v0.3.29: no synchronous preload — rendering a grid of
+    // vector cells on the UI thread would stall first frame.
+    // The first refresh's workers render disk-cached source
+    // tiles first (no network on a revisit), cells swap in as
+    // they land, and there is no loading UI at any point.
+    std::thread::spawn(evict_tiles_now);
 
     // Initial tiles (blank pastel until the real ones arrive).
     // v0.3.6: the map is a tile MODEL now, not nine properties —
@@ -2465,8 +2463,9 @@ pub fn run_ui() {
             let st = state.lock().unwrap();
             (st.tile_centre_x_px, st.tile_centre_y_px)
         };
-        ui.set_map_tiles_a(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0));
-        ui.set_map_tiles_b(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0));
+        let theme = state.lock().unwrap().theme;
+        ui.set_map_tiles_a(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0, theme));
+        ui.set_map_tiles_b(blank_tile_model(cells, tile_px, rows, cols, cx0, cy0, theme));
     }
     refresh_tiles(weak.clone(), state.clone());
 
@@ -3755,6 +3754,26 @@ pub fn run_ui() {
         });
     }
 
+    // --- v0.3.29 day/night map toggle (three-dots menu) ---
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        ui.on_toggle_map_theme(move || {
+            if let Some(ui) = w.upgrade() {
+                let theme = {
+                    let mut st = s.lock().unwrap();
+                    st.theme = st.theme.toggled();
+                    st.theme
+                };
+                save_map_theme(theme);
+                ui.set_map_night(theme == MapTheme::Night);
+                ui.set_menu_open(false);
+                eprintln!("[tile] map theme -> {}", theme.name());
+                refresh_tiles(w.clone(), s.clone());
+            }
+        });
+    }
+
     // --- photo ---
     {
         let w = weak.clone();
@@ -3821,7 +3840,7 @@ pub fn run_ui() {
     }
     // v0.3.25: watch for window size / scale changes (first
     // sizing on Android, rotation, fold/unfold, desktop resize)
-    // and re-tile at the new geometry + supersample factor.
+    // and re-tile at the new geometry + label scale.
     // Before this, geometry was only recomputed when something
     // else happened to refresh.
     {
@@ -4178,14 +4197,14 @@ mod tests {
         // of re-fetching, and the cache must never grow without
         // bound (a failed tile is never cached — see refresh_tiles).
         let mut state = SharedState::default();
-        assert!(cached_tile(&state, 14, 4458, 6715, 1).is_none());
-        let tile = crate::tiles::blank_tile();
-        store_tile(&mut state, 14, 4458, 6715, 1, tile);
-        assert!(cached_tile(&state, 14, 4458, 6715, 1).is_some());
-        assert!(cached_tile(&state, 15, 4458, 6715, 1).is_none(), "a different zoom is a different tile");
-        assert!(cached_tile(&state, 14, 4459, 6715, 1).is_none(), "a different cell is a different tile");
+        assert!(cached_tile(&state, 14, 4458, 6715, MapTheme::Night, 15).is_none());
+        let tile = blank_tile(MapTheme::Night);
+        store_tile(&mut state, 14, 4458, 6715, MapTheme::Night, 15, tile);
+        assert!(cached_tile(&state, 14, 4458, 6715, MapTheme::Night, 15).is_some());
+        assert!(cached_tile(&state, 15, 4458, 6715, MapTheme::Night, 15).is_none(), "a different zoom is a different tile");
+        assert!(cached_tile(&state, 14, 4459, 6715, MapTheme::Night, 15).is_none(), "a different cell is a different tile");
         for x in 0..200u32 {
-            store_tile(&mut state, 14, x, 6715, 1, crate::tiles::blank_tile());
+            store_tile(&mut state, 14, x, 6715, MapTheme::Night, 15, blank_tile(MapTheme::Night));
         }
         assert!(state.tile_cache.len() <= 128, "cache must stay bounded, got {}", state.tile_cache.len());
     }
@@ -4333,7 +4352,7 @@ mod tests {
         // This test pins the model side: 8 cells (4 cols x 2
         // rows) at 160px with the centre tile at (320, 160)
         // sit square, adjacent, no gaps, no overlap.
-        let blank = blank_tile().to_slint_image();
+        let blank = blank_tile(MapTheme::Night).to_slint_image();
         let model = build_tile_model(vec![blank; 8], 160.0, 2, 4, 320.0, 160.0);
         assert_eq!(model.row_count(), 8);
         let expected = [
@@ -4696,20 +4715,19 @@ mod tests {
     }
 
     #[test]
-    fn tile_cache_keys_separate_supersample_factors() {
-        // v0.3.25: a 256 tile and its 512 composite are different
-        // cache entries — serving one where the other belongs is
-        // either blur (256 in a sharp cell) or wasted memory.
+    fn tile_cache_keys_separate_themes() {
+        // v0.3.29: a night cell and a day cell are different
+        // cache entries — serving one where the other belongs
+        // would flash the wrong theme after a toggle.
         let mut state = SharedState::default();
-        store_tile(&mut state, 15, 100, 200, 1, blank_tile());
-        assert!(cached_tile(&state, 15, 100, 200, 1).is_some());
-        assert!(cached_tile(&state, 15, 100, 200, 2).is_none());
-        let comp = crate::tiles::composite_children([
-            &blank_tile(), &blank_tile(), &blank_tile(), &blank_tile(),
-        ]).unwrap();
-        store_tile(&mut state, 15, 100, 200, 2, comp);
-        assert_eq!(cached_tile(&state, 15, 100, 200, 2).unwrap().width, 512);
-        assert_eq!(cached_tile(&state, 15, 100, 200, 1).unwrap().width, 256);
+        store_tile(&mut state, 15, 100, 200, MapTheme::Night, 15, blank_tile(MapTheme::Night));
+        assert!(cached_tile(&state, 15, 100, 200, MapTheme::Night, 15).is_some());
+        assert!(cached_tile(&state, 15, 100, 200, MapTheme::Day, 15).is_none());
+        store_tile(&mut state, 15, 100, 200, MapTheme::Day, 15, blank_tile(MapTheme::Day));
+        assert!(cached_tile(&state, 15, 100, 200, MapTheme::Day, 15).is_some());
+        assert!(cached_tile(&state, 15, 100, 200, MapTheme::Night, 15).is_some());
+        // Label-scale bucket separates too (rotation/fold).
+        assert!(cached_tile(&state, 15, 100, 200, MapTheme::Night, 12).is_none());
     }
 }
 
