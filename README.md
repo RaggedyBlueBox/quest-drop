@@ -185,8 +185,124 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.31`
+App name: `Quest Drop` · Version: `0.3.34`
 Min SDK 26 · Target SDK 35
+
+## v0.3.34 — MapLibre arc (Dec 13, 2026)
+
+Yaro approved the MapLibre arc: whatever it takes for
+photo-smooth zoom. Android now renders the map with the
+MapLibre Native Vulkan SDK (13.8.0) under the translucent
+Slint surface — a continuous GPU camera instead of the CPU
+cell grid, which remains the desktop/fallback renderer.
+Bundled original Vice City day + night styles (OpenFreeMap
+source, attribution pill always visible; night lead, toggle
+persisted), street-name labels generous at every zoom.
+Rust still owns everything else: gesture classification
+(one touch, one tap = pin; second finger poisons every pin
+path before Slint dispatch), sessions/history, live links,
+search, sheet, engraved search pill. Map gestures forward
+to MapLibre as synthesized MotionEvents (pan/fling/
+double-tap native detectors); pinch and one-finger
+double-tap-drag drive continuous fractional zoom anchored
+at the fingers/tap. Quest + draft pins are GeoJSON layers
+(type colours, numbered, done dimmed) tracking the camera.
+Ambient tile cache (MapLibre default; the explicit
+OfflineManager cap call was removed during blank-map
+bisect and not re-added). First device builds rendered
+blank: root cause was the Slint map rectangle's opaque
+background (#261642 night / #ffcde2 day) painting over
+the MapView — style, engine, and network were fine all
+along; the rectangle is transparent when MapLibre is
+active. Ramus full retest (70 screenshots): night + day
+tiles/street names crisp, pan/fling no pin, clean-tap
+GeoJSON pin, double-tap zoom no pin, search recentre,
+share/second pin/DONE/history/resume/last-pin popup,
+theme persistence, zero FATAL/ANR.
+APK both-ABI 32,577,338 bytes deflated (was 20.8MB CPU
+renderer), sha256 0e09dd4b; arm64-only would be smaller.
+Tests 119 passed.
+Unproven until Yaro's phone: pinch feel, photo-smooth
+judgement, partner live round trip. Raw multi-pointer
+forwarding through the vendored backend (change 5) is
+designed + compile-verified as the next step if pinch
+feel needs native detectors (docs/vector-map.md).
+
+## v0.3.33 — pinch-pin root fix, loading + jitter (Dec 12, 2026)
+
+Yaro's real phone after 0.3.32: still super jittery, loading
+super slow, pinch randomly dropping pins, zoom must feel
+like smoothing in/out of a photo. Root causes, measured:
+render was ~89-93ms/cell on desktop release with a real
+Miami tile (40-cell grid = seconds of CPU on a phone);
+relaunch/revisit re-rendered every cell (only source .pbf
+was cached); every pan commit replaced the whole tile
+model; cell completions applied one by one mid-gesture;
+zoom refine crossfaded (ghosted labels); TileJSON discovery
+sat on the first-fetch critical path; release profile was
+size-optimised. And Slint's TouchArea is single-pointer
+while the pinch recogniser fires only after a movement
+threshold, so a staggered two-finger zoom could arrive as
+a clean tap before any pinch event.
+
+Fixes: OS-level multi-touch hook in the vendored backend —
+the second finger poisons every pin path before Slint
+dispatch, with 700ms suppression after the staggered lift;
+one touch, one tap, only. Rendered-cell disk cache (exact
+pixels, deflated, LRU): relaunch/pan revisit/theme toggle
+back serve from disk with no re-render. Batched road
+strokes (grouped by width/colour; fills stay per-feature
+because batched EvenOdd XOR-cancelled merged-neighbour
+overlaps into cell-edge bands), opt-level
+3, HTTP/2 tile fetches, TileJSON off the critical path +
+startup warm-up. Incremental tile-model row updates,
+frame-budgeted cell application (max 6/frame), layer B
+held until complete then swapped in one aligned frame with
+no crossfade, pan commit at 0.95 tile. Render measured
+after: 23.3ms/cell at phone size 384px (was 93.4), 27.8ms
+at 512px (was 88.6) — about 4x. Tests 118 passed.
+
+Architecture, honestly: the cell grid scales as one layer
+under the fingers, but refine is still CPU rasterisation,
+not a continuous GPU camera. The MapLibre Native
+compositing proof ran on device in parallel: GO — MapView
+under translucent Slint, continuous fractional zoom median
+16ms frames, no tile holes; pinch forwarding through the
+backend fork is the one unproven piece, arm64-only release
+~35MB, ~3 builds to integrate (docs/vector-map.md).
+Real-phone pinch/pan/zoom feel remains Yaro's judgement.
+
+## v0.3.32 — smoothness + double-tap pin fix (Dec 12, 2026)
+
+Yaro on his real phone: moving/zooming was "really sluggish,
+jittery and weird", and the double-tap zoom gesture was
+"leaving pins... it's a gesture not a single tap". Both fixed
+at the root:
+
+Gesture: a clean tap now shows the pin instantly but commits
+(toast + label) only after the double-tap window, so a
+double-tap, double-tap-hold-drag, or pinch restores pin,
+label and toast exactly — no pin left behind. The double-tap
+window is 500ms / 48px measured to the second press (was
+400ms / ~14px release-to-release, which a held or
+thumb-offset second tap missed). An armed second press zooms
+on release whatever its duration.
+
+Smoothness, measured: cell render was ~233ms/cell end-to-end
+on desktop release (1536px canvas for a 512px cell, full-cell
+margin). Now 46.9ms/cell at 512px and 38.5ms/cell at the new
+phone render size (384px = the cell's physical pixels,
+rounded up; labels unchanged). Canvas margin is 48px —
+label judgement still uses the full-cell expanded view, so
+seam agreement is identical (seam test passes). Geometry is
+culled to the canvas, road paths build once for
+glow/casing/fill. Pan commits reuse cached Slint images (was
+~31MB of pixel copies + 40 texture uploads per commit on the
+UI thread), cached cells clone by refcount, stale-generation
+renders abort, and prefetch is idle-only (900ms quiet, ring +
+zoom+1 centre, 2 workers, generation-cancelled — was ~110
+cell renders after every refresh, saturating the CPU while
+the finger moved). Hot-path logging removed from release.
 
 ## v0.3.31 — engraved menu dots, one-finger zoom, lightweight (Dec 12, 2026)
 

@@ -18,7 +18,7 @@
 use serde::Deserialize;
 
 /// Required Nominatim User-Agent. Identifies the app and its author.
-pub const USER_AGENT: &str = "QuestDrop/0.3.30 (RaggedyBlueBox)";
+pub const USER_AGENT: &str = "QuestDrop/0.3.32 (RaggedyBlueBox)";
 
 /// Top search bar geometry, in Slint logical px (phone layout).
 /// v0.3.10: the 0.3.9 fix for the dead top edge did NOT land
@@ -567,6 +567,22 @@ pub fn pinch_target_zoom(start_zoom: u8, scale: f32) -> u8 {
 /// one whole zoom step (scale 2.0 / 0.5), so a comfortable
 /// thumb slide covers about two steps either way. Pure,
 /// unit-tested; the target zoom reuses pinch_target_zoom.
+/// Double-tap window / tolerance (v0.3.32). Yaro's phone:
+/// double-tapping to zoom left pins. Root causes: the window
+/// was 400ms measured release-to-release (a held second tap
+/// blew it), and the spot tolerance was 0.03 of map width
+/// (~14px — a real thumb's second tap lands further away).
+/// Now: 500ms from first release to second PRESS, 48px spot
+/// tolerance (Android's own double-tap slop is ~40px+).
+pub const DOUBLE_TAP_WINDOW_MS: u128 = 500;
+pub const DOUBLE_TAP_MAX_DIST_PX: f32 = 48.0;
+
+pub fn is_double_tap_px(elapsed_ms: u128, dx_px: f32, dy_px: f32) -> bool {
+    elapsed_ms < DOUBLE_TAP_WINDOW_MS
+        && dx_px.abs() <= DOUBLE_TAP_MAX_DIST_PX
+        && dy_px.abs() <= DOUBLE_TAP_MAX_DIST_PX
+}
+
 pub fn one_finger_zoom_scale(dy_px: f32) -> f32 {
     2f32.powf(-dy_px / 180.0).clamp(0.2, 5.0)
 }
@@ -1005,6 +1021,11 @@ mod tests {
         assert_eq!(pinch_target_zoom(15, one_finger_zoom_scale(-40.0)), 15, "small drag stays");
         assert_eq!(one_finger_zoom_scale(-10000.0), 5.0, "clamped");
         assert_eq!(one_finger_zoom_scale(10000.0), 0.2, "clamped");
+        // v0.3.32 double-tap tolerance: thumb-realistic.
+        assert!(is_double_tap_px(499, 48.0, -48.0));
+        assert!(is_double_tap_px(300, 30.0, 20.0), "second tap 30px away is still a double-tap");
+        assert!(!is_double_tap_px(500, 0.0, 0.0), "window closed");
+        assert!(!is_double_tap_px(200, 49.0, 0.0), "too far = new pin");
         // Anchored: tap at fraction 0.75, zoom in one step,
         // centre moves halfway toward the tap.
         assert!((focal_centre_fraction(0.75, 2.0) - 0.625).abs() < 1e-9);
@@ -1083,6 +1104,39 @@ mod tests {
         g.down(200.0, 450.0);
         assert!(!g.down(280.0, 450.0), "second finger is not a tap");
         assert_eq!(g.up(200.0, 450.0, 200), GestureOutcome::Ignored);
+    }
+
+    #[test]
+    fn gesture_pinch_staggered_fingers_never_drop_pin() {
+        // v0.3.33 real-phone bug: pinch starting as a tap.
+        // Finger 1 lands, finger 2 lands staggered, neither
+        // moves past the tap threshold (pinch recogniser has
+        // not fired yet), fingers lift one at a time. Every
+        // release must be Ignored — one touch, one tap, only.
+        let mut g = MapGesture::default();
+        assert!(g.down(200.0, 450.0));
+        assert!(!g.down(280.0, 450.0), "second finger poisons");
+        assert_eq!(g.up(280.0, 450.0, 180), GestureOutcome::Ignored);
+        assert_eq!(g.up(200.0, 450.0, 220), GestureOutcome::Ignored);
+        // Pinch recogniser fires, then one finger lifts and
+        // the remaining finger taps in place: still ignored.
+        let mut g = MapGesture::default();
+        g.down(200.0, 450.0);
+        g.pinch_started();
+        assert_eq!(g.up(280.0, 450.0, 300), GestureOutcome::Ignored);
+        g.pinch_ended();
+        assert_eq!(g.up(200.0, 450.0, 350), GestureOutcome::Ignored);
+        // A genuinely fresh single tap after all fingers are
+        // up works again (the bridge adds a time suppression
+        // on top; the classifier itself is reusable).
+        assert!(g.down(240.0, 500.0));
+        assert_eq!(g.up(240.0, 500.0, 100), GestureOutcome::CleanTap);
+        // Second finger during a drag-pan: pan, never pin.
+        let mut g = MapGesture::default();
+        g.down(200.0, 450.0);
+        assert!(g.moved(200.0, 380.0));
+        assert!(!g.down(300.0, 450.0));
+        assert_eq!(g.up(200.0, 380.0, 300), GestureOutcome::Ignored);
     }
 
     #[test]

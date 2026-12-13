@@ -1,7 +1,7 @@
 # Quest Drop patch to Slint 1.19.1's Android backend
 
 This is a verbatim copy of the crates.io crate
-`i-slint-backend-android-activity` 1.19.1, with TWO changes:
+`i-slint-backend-android-activity` 1.19.1, with FOUR changes:
 
 ## 1. Native cursor handle disabled (`androidwindowadapter.rs`)
 
@@ -104,6 +104,28 @@ seconds of system chatter), grep `[touch]`, `[focus]`, `[hit]` —
   to move the bar below that region, not more Slint geometry).
 The log is Down/Up/Cancel only (no Moved), so it cannot flood
 logcat. It is diagnostic, not behaviour: it changes no dispatch.
+
+## 4. Multi-touch hook (`lib.rs`, `androidwindowadapter.rs`) — v0.3.33
+
+New in `lib.rs`: a `MULTITOUCH_HOOK` static, a public
+`set_multitouch_hook(f)` to register it, and a crate-internal
+`multitouch_notify(action, pointers)` the backend calls
+BEFORE dispatching Down / PointerDown / PointerUp / Up /
+Cancel touches to Slint, with the MotionEvent pointer count.
+
+## Why (change 4)
+
+Slint's TouchArea is a single-pointer abstraction and the
+ScaleRotateGestureHandler only reports `started` once the
+pinch recogniser crosses its movement threshold. A pinch
+whose fingers land staggered, move little, and lift one at
+a time could therefore reach the app as an ordinary tap
+release before any pinch event fired — on Yaro's real phone
+(Dec 12, 2026) two-finger zoom randomly dropped pins. The
+app registers this hook in `src/bridge.rs` and poisons every
+pin path synchronously the moment a second pointer exists,
+so no release, however Slint routes it, can drop or commit
+a pin. One touch, one tap, only.
 
 ## Licence
 

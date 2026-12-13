@@ -20,7 +20,7 @@ i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-acti
 
 [package]
 name = "gta-missions"
-version = "0.3.31"
+version = "0.3.34"
 edition = "2021"
 authors = ["RaggedyBlueBox"]
 license = "MIT"
@@ -51,7 +51,9 @@ sha2 = "0.10"
 # Default features bring the FemtoVG/OpenGL renderer — no Skia, so
 # no NDK r30 requirement. On desktop the winit backend is used.
 slint = { version = "1.19", features = ["backend-android-activity-06"] }
-reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
+# v0.3.33: http2 so tile fetches multiplex over one warm
+# connection instead of 4 parallel TLS/HTTP1.1 sockets.
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls", "http2"], default-features = false }
 # v0.3.29 vector map: on-device rendering of OpenFreeMap
 # vector tiles. tiny-skia = antialiased path fill/stroke,
 # ab_glyph = Inter glyph outlines for native-size labels,
@@ -98,7 +100,11 @@ name = "com.raggedybluebox.gtamissions.QuestDropActivity"
 config_changes = "orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|density|layoutDirection"
 
 [profile.release]
-opt-level = "s"
+# v0.3.33: opt-level 3, not "s". The map renderer is CPU
+# hot code on the phone; size optimisation was trading
+# frame time for APK bytes (19MB after v0.3.31 deflation
+# leaves plenty of headroom).
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

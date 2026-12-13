@@ -26,7 +26,7 @@ use crate::clipboard::copy_text;
 use crate::map::{
     grid_centre_fraction, latlon_from_map_fraction_centred_sized, lerp_centre,
     map_fraction_from_latlon_centred_sized, next_zoom, pan_centre,
-    focal_centre_fraction, one_finger_zoom_scale,
+    focal_centre_fraction, is_double_tap_px, one_finger_zoom_scale,
     pan_centre_by_fraction_centred_sized, pinch_target_zoom, smoothstep,
     GestureOutcome, MapGesture, Place, CENTRE_ANIM_MS, DEFAULT_LAT, DEFAULT_LON,
     DEFAULT_ZOOM,
@@ -42,6 +42,29 @@ use crate::tiles::{
 };
 use crate::vector::{blank_tile, MapTheme};
 use crate::{AppWindow, MapPin, MapTile, SentQuest, SessionItem};
+
+/// Identity of one applied map-model cell (v0.3.33):
+/// (zoom, x, y, theme, k-bucket, is_placeholder, tile_px_bits,
+/// centre_tile_x_bits, centre_tile_y_bits). A row is only
+/// re-set when its key changes.
+pub type ModelCellKey = (u8, u32, u32, u8, u8, bool, u32, u32, u32);
+
+/// How long after any multi-touch event pin drops stay
+/// suppressed (v0.3.33). Covers the staggered lift: fingers
+/// leave one at a time, and the last lift must not read as
+/// a tap. A deliberate tap after a pinch waits this long.
+pub const MULTI_TOUCH_SUPPRESS_MS: u128 = 700;
+
+/// Pure pin-suppression predicate (unit-tested): a pin may
+/// only drop/commit when no multi-touch is active and none
+/// happened inside the suppression window.
+pub fn pin_suppressed_by_multitouch(
+    multi_touch_active: bool,
+    last_multi_touch_ms_ago: Option<u128>,
+) -> bool {
+    multi_touch_active
+        || last_multi_touch_ms_ago.map(|ms| ms < MULTI_TOUCH_SUPPRESS_MS).unwrap_or(false)
+}
 
 #[derive(Debug, Clone)]
 pub struct SharedState {
@@ -76,6 +99,34 @@ pub struct SharedState {
     /// size instead of reusing a differently-scaled cell.
     /// Bounded by entries AND bytes (see store_tile).
     pub tile_cache: HashMap<(u8, u32, u32, u8, u8), GradedTile>,
+    /// Running byte total of tile_cache (v0.3.32: store_tile
+    /// used to re-sum every cell's pixels on every store).
+    pub tile_cache_bytes: usize,
+    /// v0.3.32: a finger/pinch is on the map right now.
+    /// Background prefetch waits for idle instead of competing
+    /// with the gesture for CPU (the jitter root cause).
+    pub map_gesture_active: bool,
+    /// v0.3.33: OS-level multi-touch truth from the vendored
+    /// backend hook. Slint's TouchArea is single-pointer and
+    /// the pinch recogniser only fires after a movement
+    /// threshold, so a staggered two-finger zoom could reach
+    /// drop-pin-at as a clean tap before any pinch event —
+    /// Yaro's phone dropped pins while pinch-zooming. While
+    /// `multi_touch_active`, and for MULTI_TOUCH_SUPPRESS_MS
+    /// after the last multi-touch event, NO pin may drop,
+    /// move, commit, or toast. One touch, one tap, only.
+    pub multi_touch_active: bool,
+    pub last_multi_touch_at: Option<std::time::Instant>,
+    /// Last grid keys applied to layer A / B models, so a pan
+    /// commit updates only changed rows instead of rebuilding
+    /// the whole 40-image model (v0.3.33 jitter: VecModel
+    /// replacement recreated every Image item per commit).
+    pub model_keys_a: Vec<ModelCellKey>,
+    pub model_keys_b: Vec<ModelCellKey>,
+    /// View key the last prefetch ran for; identical views
+    /// never prefetch twice (centre animation refreshes every
+    /// 16ms and used to spawn prefetch threads each step).
+    pub last_prefetch_view: Option<(i64, i64, u8, u8)>,
     /// Bumped on every refresh_tiles call. A tile fetch from an
     /// older refresh is stale and is dropped instead of
     /// overwriting newer tiles.
@@ -153,7 +204,7 @@ pub struct SharedState {
     /// double-tap, not a second pin — see is_double_tap and the
     /// drop-pin-at handler. Cleared when a double-tap zooms, so
     /// the tap after that is a fresh single tap again.
-    pub last_pin_drop: Option<(std::time::Instant, f64, f64)>,
+    pub last_pin_drop: Option<(std::time::Instant, f64, f64, f32, f32)>,
     /// v0.3.22 animated recentre: the centre glide in flight
     /// (if any) — from/to lat/lon, when it started, how long
     /// it runs. A drag (pan-map-by) cancels it, so the finger
@@ -186,6 +237,9 @@ pub struct SharedState {
     /// flight (1.0 = none). The tile layer scales live under
     /// the fingers; the zoom step commits on release.
     pub pinch_live_scale: f32,
+    /// v0.3.34: last cumulative pinch/zoom-drag scale fed to
+    /// MapLibre zoomBy deltas (1.0 = gesture start).
+    pub maplibre_last_zoom_scale: f32,
     /// v0.3.31 one-finger double-tap-drag zoom: armed when a
     /// press lands within the double-tap window near the last
     /// pin drop; activates once vertical travel passes the tap
@@ -202,6 +256,14 @@ pub struct SharedState {
     /// (a double-tap restore must not be overwritten by the
     /// first tap's late label).
     pub pin_label_gen: u64,
+    /// v0.3.32 deferred pin commit generation: a clean tap
+    /// shows the pin at once but commits (toast + label) only
+    /// after the double-tap window, so a double-tap / zoom
+    /// gesture can never leave a pin or a "Pin dropped."
+    /// toast behind. Bumped to cancel a pending commit.
+    pub pending_pin_gen: u64,
+    /// A tentative (uncommitted) pin is showing.
+    pub pending_pin_active: bool,
     /// Zoom-scale animation generation (timer chain identity).
     pub zoom_scale_gen: u64,
     /// v0.3.23: when the last view (centre/zoom) was last
@@ -405,6 +467,13 @@ impl Default for SharedState {
             suggestions: Vec::new(),
             last_suggestion_query: String::new(),
             tile_cache: HashMap::new(),
+            tile_cache_bytes: 0,
+            map_gesture_active: false,
+            multi_touch_active: false,
+            last_multi_touch_at: None,
+            model_keys_a: Vec::new(),
+            model_keys_b: Vec::new(),
+            last_prefetch_view: None,
             tile_generation: 0,
             tile_load: TileLoadState::default(),
             last_tile_centre: (DEFAULT_LAT, DEFAULT_LON, DEFAULT_ZOOM),
@@ -438,10 +507,13 @@ impl Default for SharedState {
             gesture: MapGesture::default(),
             press_at: None,
             pinch_live_scale: 1.0,
+            maplibre_last_zoom_scale: 1.0,
             zoom_drag: None,
             pin_before_drop: None,
             pin_label_before_drop: String::new(),
             pin_label_gen: 0,
+            pending_pin_gen: 0,
+            pending_pin_active: false,
             zoom_scale_gen: 0,
             // Long ago, so the first refresh persists the view.
             last_view_saved_at: std::time::Instant::now()
@@ -494,6 +566,58 @@ pub fn k_bucket(px_per_logical: f32) -> u8 {
     (px_per_logical * 4.0).round().clamp(1.0, 255.0) as u8
 }
 
+/// Render resolution for a cell (v0.3.32): the physical pixels
+/// the cell actually covers, rounded up to a 32px step,
+/// clamped 320..=512. A typical phone cell is ~137 logical px
+/// at scale 2.625 = ~360 physical px, so 384 render px is
+/// already supersampled; the fixed 512 rendered 78% more
+/// pixels than the display can show, every cell, every zoom.
+pub fn render_px_for(tile_px: f32, scale_factor: f32) -> u32 {
+    let physical = tile_px * scale_factor.max(0.5);
+    ((physical / 32.0).ceil() as u32 * 32).clamp(320, 512)
+}
+
+/// UI-thread cache of Slint images per rendered cell
+/// (v0.3.32). refresh_tiles used to convert every cell to a
+/// fresh slint::Image on every pan commit — 40 cells, ~31MB
+/// of pixel copies plus 40 GPU texture uploads, on the UI
+/// thread, every ~120px of drag. That hitch is the jitter.
+/// Images are not Send, so the cache is thread-local; every
+/// caller here runs on the UI thread. Cloning a cached Image
+/// shares the pixel buffer, so the renderer reuses its
+/// texture. Key: (zoom, x, y, theme, bucket, placeholder).
+thread_local! {
+    static CELL_IMAGES: std::cell::RefCell<
+        HashMap<(u8, u32, u32, u8, u8, bool), slint::Image>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+fn cell_image(
+    key: (u8, u32, u32, u8, u8, bool),
+    tile: &GradedTile,
+) -> slint::Image {
+    CELL_IMAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(img) = cache.get(&key) {
+            return img.clone();
+        }
+        if cache.len() >= 192 {
+            cache.clear();
+        }
+        let img = tile.to_slint_image();
+        cache.insert(key, img.clone());
+        img
+    })
+}
+
+fn cell_image_cached(key: (u8, u32, u32, u8, u8, bool)) -> Option<slint::Image> {
+    CELL_IMAGES.with(|cache| cache.borrow().get(&key).cloned())
+}
+
+fn blank_image(theme: MapTheme) -> slint::Image {
+    cell_image((0, 0, 0, theme.as_u8(), 0, true), &blank_tile(theme))
+}
+
 /// A cached rendered cell, if one was rendered before at this
 /// theme and label scale.
 pub fn cached_tile(
@@ -527,10 +651,14 @@ pub fn store_tile(
     tile: GradedTile,
 ) {
     let key = (zoom, x, y, theme.as_u8(), bucket);
-    state.tile_cache.insert(key, tile);
+    if let Some(old) = state.tile_cache.insert(key, tile) {
+        state.tile_cache_bytes = state.tile_cache_bytes.saturating_sub(old.pixels.len());
+    }
+    state.tile_cache_bytes += state.tile_cache[&key].pixels.len();
     loop {
-        let bytes: usize = state.tile_cache.values().map(|t| t.pixels.len()).sum();
-        if state.tile_cache.len() <= MAX_MEMORY_TILES && bytes <= MAX_MEMORY_TILE_BYTES {
+        if state.tile_cache.len() <= MAX_MEMORY_TILES
+            && state.tile_cache_bytes <= MAX_MEMORY_TILE_BYTES
+        {
             break;
         }
         let victim = state
@@ -547,7 +675,10 @@ pub fn store_tile(
             });
         match victim {
             Some(k) => {
-                state.tile_cache.remove(&k);
+                if let Some(old) = state.tile_cache.remove(&k) {
+                    state.tile_cache_bytes =
+                        state.tile_cache_bytes.saturating_sub(old.pixels.len());
+                }
             }
             None => break,
         }
@@ -598,38 +729,110 @@ fn blank_tile_model(
     centre_tile_y: f32,
     theme: MapTheme,
 ) -> ModelRc<MapTile> {
-    let blank = blank_tile(theme).to_slint_image();
+    let blank = blank_image(theme);
     build_tile_model(vec![blank; cells], tile_px, rows, cols, centre_tile_x, centre_tile_y)
 }
 
-/// Replace one cell of a tile model (layer A = false, B = true).
-/// The model is a VecModel, so set_row_data swaps the cell in
-/// place without rebuilding the whole grid. The cell keeps the
-/// centred-grid geometry (same centre-tile origin as
-/// build_tile_model), or a swapped-in tile would jump a tile
-/// sideways from its neighbours.
-fn set_tile_in_model(
-    ui: &AppWindow,
+/// v0.3.33 frame-budgeted cell application. Worker
+/// completions used to set_row_data one by one as they
+/// landed: up to 40 model notifications + texture uploads
+/// staggered across the gesture, each forcing layout/render
+/// work on the UI thread — visible pop/jitter, worst during
+/// zoom refine. Now completions queue here (UI thread only,
+/// hence thread-local) and flush at most
+/// CELL_FLUSH_PER_FRAME per 16ms tick. Layer B (zoom refine,
+/// invisible until complete) is held entirely and applied
+/// in one batch by finish_zoom_swap, so the scaled layer A
+/// stays photo-smooth under the fingers and B swaps in once,
+/// geographically aligned, with no per-cell pop.
+pub const CELL_FLUSH_PER_FRAME: usize = 6;
+
+struct PendingCell {
     layer_b: bool,
-    i: usize,
-    img: slint::Image,
-    tile_px: f32,
-    rows: usize,
-    cols: usize,
-    centre_tile_x: f32,
-    centre_tile_y: f32,
+    generation: u64,
+    index: usize,
+    tile: MapTile,
+    key: ModelCellKey,
+}
+
+thread_local! {
+    static PENDING_CELLS: std::cell::RefCell<Vec<PendingCell>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CELL_FLUSH_SCHEDULED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn queue_cell_update(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    pending: PendingCell,
 ) {
-    let centre_row = (rows.max(3) / 2) as f32;
-    let centre_col = (cols.max(4) / 2) as f32;
-    let model = if layer_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
-    model.set_row_data(
-        i,
-        MapTile {
-            image: img,
-            x: centre_tile_x + ((i % cols) as f32 - centre_col) * tile_px,
-            y: centre_tile_y + ((i / cols) as f32 - centre_row) * tile_px,
-        },
-    );
+    let is_b = pending.layer_b;
+    PENDING_CELLS.with(|q| q.borrow_mut().push(pending));
+    if is_b {
+        return; // held until finish_zoom_swap
+    }
+    let scheduled = CELL_FLUSH_SCHEDULED.with(|f| f.replace(true));
+    if !scheduled {
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            CELL_FLUSH_SCHEDULED.with(|f| f.set(false));
+            flush_cell_updates(weak, state, false);
+        });
+    }
+}
+
+fn flush_cell_updates(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    include_b: bool,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    let generation = state.lock().unwrap().tile_generation;
+    let mut batch: Vec<PendingCell> = Vec::new();
+    PENDING_CELLS.with(|q| {
+        let mut q = q.borrow_mut();
+        // Drop stale generations outright.
+        q.retain(|p| p.generation == generation);
+        let mut i = 0;
+        while i < q.len() && batch.len() < CELL_FLUSH_PER_FRAME {
+            if q[i].layer_b && !include_b {
+                i += 1;
+                continue;
+            }
+            batch.push(q.remove(i));
+        }
+        // Layer B flush (zoom swap) takes ALL B cells at
+        // once: one model batch, one render.
+        if include_b {
+            let mut i = 0;
+            while i < q.len() {
+                if q[i].layer_b {
+                    batch.push(q.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    });
+    for p in batch {
+        let model = if p.layer_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
+        model.set_row_data(p.index, p.tile);
+        let mut st = state.lock().unwrap();
+        let keys = if p.layer_b { &mut st.model_keys_b } else { &mut st.model_keys_a };
+        if p.index < keys.len() {
+            keys[p.index] = p.key;
+        }
+    }
+    // More layer-A cells waiting: keep flushing per frame.
+    let more_a = PENDING_CELLS.with(|q| {
+        q.borrow().iter().any(|p| !p.layer_b && p.generation == generation)
+    });
+    if more_a && !CELL_FLUSH_SCHEDULED.with(|f| f.replace(true)) {
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            CELL_FLUSH_SCHEDULED.with(|f| f.set(false));
+            flush_cell_updates(weak, state, false);
+        });
+    }
 }
 
 /// First letter of a name, uppercased, or "?" when empty.
@@ -724,6 +927,37 @@ pub fn set_pin_ui(ui: &AppWindow, state: &SharedState) {
         })
         .unwrap_or_default();
     ui.set_map_pins(ModelRc::new(VecModel::from(pins)));
+    // v0.3.34: MapLibre GeoJSON pins track the camera on the
+    // GPU; type colours, done dimmed, numbered labels, plus
+    // the draft gift pin.
+    if crate::maplibre::active() {
+        const TYPE_HEX: [&str; 8] = [
+            "#F5A623", "#34C759", "#2F9DFF", "#8E6BFF",
+            "#FF6B2C", "#FF2E7E", "#2EE6C8", "#7C8DB0",
+        ];
+        let mut geo: Vec<(f64, f64, &str, f64, String)> = Vec::new();
+        if let Some(room) = &state.room {
+            for (i, m) in room.missions.iter().enumerate() {
+                if let (Some(lat), Some(lon)) = (m.lat, m.lon) {
+                    geo.push((
+                        lat,
+                        lon,
+                        TYPE_HEX[m.quest_type.icon_index() as usize % 8],
+                        if m.done { 0.45 } else { 1.0 },
+                        format!("{}", i + 1),
+                    ));
+                }
+            }
+        }
+        if let Some((lat, lon)) = state.pin {
+            geo.push((lat, lon, "#FF2E7E", 1.0, String::new()));
+        }
+        let refs: Vec<(f64, f64, &str, f64, &str)> = geo
+            .iter()
+            .map(|(a, b, c, d, e)| (*a, *b, *c, *d, e.as_str()))
+            .collect();
+        crate::maplibre::set_pins_geojson(&crate::maplibre::pins_geojson(&refs));
+    }
 }
 
 /// What deleting a quest did to the room (v0.3.27 lifecycle).
@@ -1162,6 +1396,12 @@ pub fn centre_for_grid(state: &Mutex<SharedState>) -> (f64, f64, u8) {
 /// Unused-import note: AtomicUsize/Ordering are kept for the
 /// worker-pool queue length bookkeeping below.
 fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    // v0.3.34 MapLibre arc: on Android the GPU map engine
+    // renders under Slint; the CPU cell grid is desktop/
+    // fallback only. Camera state syncs via the poll timer.
+    if crate::maplibre::active() {
+        return;
+    }
     let Some(ui) = weak.upgrade() else { return };
     // v0.3.6: the grid is sized to the REAL map rectangle.
     // tile_px = window width / 3, rows cover the full height.
@@ -1191,11 +1431,11 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // nothing about how many physical pixels the cell covers.
     let cols = cols_for_width(win_w, tile_px);
     let scale = ui.window().scale_factor();
-    // v0.3.29 vector: every cell renders at 512px from geometry
-    // (at least the physical cell size on high-DPI phones, so
-    // the GPU only scales down), style sizes in logical px
-    // scaled by px_per_logical — labels native-size everywhere.
-    let render_px = 512u32;
+    // v0.3.32: render at the cell's physical size (rounded
+    // up, capped 512) instead of a fixed 512 — see
+    // render_px_for. Labels stay native-size: style sizes
+    // scale by px_per_logical either way.
+    let render_px = render_px_for(tile_px, scale);
     let px_per_logical = render_px as f32 / tile_px;
     let bucket = k_bucket(px_per_logical);
     let theme = state.lock().unwrap().theme;
@@ -1244,6 +1484,7 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // grid came from cache. v0.3.15: the centred-grid geometry
     // is logged too, so a future pin/label mismatch can be
     // told apart from a fetch failure at a glance.
+    #[cfg(debug_assertions)]
     eprintln!(
         "[tile] refresh zoom={zoom} rows={rows} cols={cols} tile_px={tile_px} scale={scale} theme={} render={render_px} k={px_per_logical:.2} win={win_w}x{win_h} cells={cells} centre_frac=({frac_x:.3},{frac_y:.3}) centre_tile=({centre_tile_x:.1},{centre_tile_y:.1}) visible={visible_width_tiles:.2}x{visible_height_tiles:.2}", theme.name()
     );
@@ -1251,59 +1492,99 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // immediately; misses keep the previous image at that cell
     // (or blank when the grid size changed), so a pan never
     // flashes the whole map pink.
-    let blank = blank_tile(theme).to_slint_image();
+    let blank = blank_image(theme);
     let old_model = if target_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
     let old_len = old_model.row_count();
     let mut images: Vec<slint::Image> = Vec::with_capacity(cells);
     let mut misses: Vec<(usize, u32, u32)> = Vec::new();
+    // One lock for the whole grid (v0.3.32: this loop used to
+    // lock per cell, twice on a miss, and clone every cached
+    // cell's pixels). Cached cells become cached Images —
+    // no pixel copy, no texture re-upload on a pan commit.
+    let cell_tiles: Vec<Option<GradedTile>> = {
+        let s = state.lock().unwrap();
+        grid.iter()
+            .map(|(x, y)| cached_tile(&s, zoom, *x, *y, theme, bucket))
+            .collect()
+    };
+    let mut model_keys: Vec<ModelCellKey> = Vec::with_capacity(cells);
     for (i, (x, y)) in grid.iter().enumerate() {
-        let cached = {
-            let s = state.lock().unwrap();
-            cached_tile(&s, zoom, *x, *y, theme, bucket)
-        };
-        match cached {
-            Some(tile) => images.push(tile.to_slint_image()),
+        match &cell_tiles[i] {
+            Some(tile) => {
+                model_keys.push((
+                    zoom, *x, *y, theme.as_u8(), bucket, false,
+                    tile_px.to_bits(), centre_tile_x.to_bits(), centre_tile_y.to_bits(),
+                ));
+                images.push(cell_image(
+                    (zoom, *x, *y, theme.as_u8(), bucket, false),
+                    tile,
+                ))
+            }
             None => {
+                model_keys.push((
+                    zoom, *x, *y, theme.as_u8(), bucket, true,
+                    tile_px.to_bits(), centre_tile_x.to_bits(), centre_tile_y.to_bits(),
+                ));
                 misses.push((i, *x, *y));
-                // v0.3.23: a miss shows a SCALED-UP lower-zoom
-                // tile when one is cached (the parent at zoom-1,
-                // correct quadrant, 2x nearest-neighbour) — the
-                // Google/Apple Maps placeholder — falling back
-                // to the previous layer's image at that cell, and
-                // only then to blank. The map never sits blank
-                // while the real tile loads, and there is NO
-                // loading overlay at all any more (v0.3.23
-                // removed it entirely). The placeholder is never
-                // stored as the child tile; the real tile still
-                // fetches and swaps in when ready.
-                let placeholder = {
-                    let s = state.lock().unwrap();
-                    if zoom > 0 {
-                        cached_tile(&s, zoom - 1, x / 2, y / 2, theme, bucket)
-                            .map(|parent| upscale_parent_tile(&parent, *x, *y))
-                    } else {
-                        None
+                // Placeholder: scaled-up parent quadrant, image-
+                // cached so the upscale runs once per child.
+                let ph_key = (zoom, *x, *y, theme.as_u8(), bucket, true);
+                let placeholder = cell_image_cached(ph_key).or_else(|| {
+                    if zoom == 0 {
+                        return None;
                     }
-                };
+                    let parent = {
+                        let s = state.lock().unwrap();
+                        cached_tile(&s, zoom - 1, x / 2, y / 2, theme, bucket)
+                    }?;
+                    Some(cell_image(ph_key, &upscale_parent_tile(&parent, *x, *y)))
+                });
                 let prev = if old_len == cells {
                     old_model.row_data(i).map(|t| t.image)
                 } else {
                     None
                 };
-                images.push(
-                    placeholder
-                        .map(|t| t.to_slint_image())
-                        .or(prev)
-                        .unwrap_or_else(|| blank.clone()),
-                );
+                images.push(placeholder.or(prev).unwrap_or_else(|| blank.clone()));
             }
         }
     }
-    let model = build_tile_model(images, tile_px, rows, cols, centre_tile_x, centre_tile_y);
-    if target_b {
-        ui.set_map_tiles_b(model);
-    } else {
-        ui.set_map_tiles_a(model);
+    // v0.3.33 incremental model apply: replacing the whole
+    // VecModel on every pan commit recreated all ~40 Image
+    // items (layout + texture rebind) mid-gesture — a core
+    // jitter source. When the grid shape is unchanged, keep
+    // the existing model and set_row_data only changed rows.
+    {
+        let old_keys = {
+            let st = state.lock().unwrap();
+            if target_b { st.model_keys_b.clone() } else { st.model_keys_a.clone() }
+        };
+        if old_len == cells && old_keys.len() == cells {
+            let model = if target_b { ui.get_map_tiles_b() } else { ui.get_map_tiles_a() };
+            let centre_row = (rows.max(3) / 2) as f32;
+            let centre_col = (cols.max(4) / 2) as f32;
+            for (i, image) in images.into_iter().enumerate() {
+                if old_keys[i] != model_keys[i] {
+                    model.set_row_data(i, MapTile {
+                        image,
+                        x: centre_tile_x + ((i % cols) as f32 - centre_col) * tile_px,
+                        y: centre_tile_y + ((i / cols) as f32 - centre_row) * tile_px,
+                    });
+                }
+            }
+        } else {
+            let model = build_tile_model(images, tile_px, rows, cols, centre_tile_x, centre_tile_y);
+            if target_b {
+                ui.set_map_tiles_b(model);
+            } else {
+                ui.set_map_tiles_a(model);
+            }
+        }
+        let mut st = state.lock().unwrap();
+        if target_b {
+            st.model_keys_b = model_keys;
+        } else {
+            st.model_keys_a = model_keys;
+        }
     }
     // v0.3.2: the load state is started from the pending set —
     // it drives retries and the failure card only. v0.3.23:
@@ -1365,7 +1646,7 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
     // nothing) and the parallel prefetch, a pan or zoom fills
     // in noticeably faster than the 3-worker version.
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(misses)));
-    let workers = 6.min(queue.lock().unwrap().len());
+    let workers = 4.min(queue.lock().unwrap().len());
     for _ in 0..workers {
         let w2 = weak.clone();
         let s2 = state.clone();
@@ -1376,6 +1657,14 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                 q.pop_front()
             };
             let Some((i, x, y)) = next else { break };
+            // Stale generation: the view moved on — do not burn
+            // CPU rendering cells nobody will see (v0.3.32:
+            // during a pan/zoom every commit spawned renders
+            // for the previous view too, saturating the CPU
+            // exactly while the finger was moving).
+            if s2.lock().unwrap().tile_generation != generation {
+                break;
+            }
             // Disk cache first (smart cache): a revisit or
             // relaunch composites from disk with no network.
             let fetched = cached_display_tile(theme, zoom, x, y, render_px, px_per_logical)
@@ -1416,7 +1705,30 @@ fn refresh_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
                     let st = s3.lock().unwrap();
                     (st.tile_rows, st.tile_cols, st.tile_centre_x_px, st.tile_centre_y_px)
                 };
-                set_tile_in_model(&ui, target_b, i, tile.to_slint_image(), tile_px, rows_g, cols_g, cx_g, cy_g);
+                let img = cell_image((zoom, x, y, theme.as_u8(), bucket, false), &tile);
+                // v0.3.33: queue, don't apply inline (see
+                // queue_cell_update: frame-budgeted A,
+                // held-until-complete B).
+                let centre_row = (rows_g.max(3) / 2) as f32;
+                let centre_col = (cols_g.max(4) / 2) as f32;
+                queue_cell_update(
+                    w3.clone(),
+                    s3.clone(),
+                    PendingCell {
+                        layer_b: target_b,
+                        generation,
+                        index: i,
+                        tile: MapTile {
+                            image: img,
+                            x: cx_g + ((i % cols_g) as f32 - centre_col) * tile_px,
+                            y: cy_g + ((i / cols_g) as f32 - centre_row) * tile_px,
+                        },
+                        key: (
+                            zoom, x, y, theme.as_u8(), bucket, false,
+                            tile_px.to_bits(), cx_g.to_bits(), cy_g.to_bits(),
+                        ),
+                    },
+                );
                 // Record the completion and decide, under one
                 // lock, whether this refresh is done and whether
                 // a retry is owed. Only the worker that empties
@@ -1669,7 +1981,7 @@ fn step_fling(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
         // commits (each rebuilds the tile model) during a fast
         // glide, so movement stays free. Spare grid columns/rows
         // cover the larger offset.
-        let half_tile = state.lock().unwrap().tile_px * 0.75;
+        let half_tile = state.lock().unwrap().tile_px * 0.95;
         if ox.abs() > half_tile || oy.abs() > half_tile {
             commit_pan_offset(weak.clone(), state.clone());
         } else {
@@ -1725,7 +2037,121 @@ pub fn fling_velocity(samples: &[(std::time::Instant, f32, f32)]) -> Option<(f32
     Some((dx / dt, dy / dt))
 }
 
+/// Undo a tentative pin drop exactly (v0.3.32): pin, label
+/// generation, pending commit. Returns the label to restore,
+/// or None when no tentative pin was showing. Zoom gestures
+/// (double-tap, zoom-drag, pinch) call this so they can
+/// never leave a pin behind — Yaro: "it's a gesture not a
+/// single tap".
+/// True when multi-touch currently forbids any pin action
+/// (v0.3.33, see SharedState::multi_touch_active).
+fn multitouch_suppresses_pin(st: &SharedState) -> bool {
+    pin_suppressed_by_multitouch(
+        st.multi_touch_active,
+        st.last_multi_touch_at.map(|t| t.elapsed().as_millis()),
+    )
+}
+
+/// Poison every pin path because a second finger exists
+/// (v0.3.33): classifier invalid, tentative pin restored,
+/// pending commit cancelled, zoom-drag disarmed. Returns
+/// the label to restore in the UI, if a tentative pin was
+/// showing. Called from the OS multi-touch hook BEFORE
+/// Slint dispatch, and from pinch-started as belt-and-braces.
+fn poison_pin_for_multitouch(st: &mut SharedState) -> Option<String> {
+    st.multi_touch_active = true;
+    st.last_multi_touch_at = Some(std::time::Instant::now());
+    st.gesture.pinch_started();
+    st.press_at = None;
+    st.zoom_drag = None;
+    st.suppress_pin_until =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(900));
+    restore_tentative_pin(st)
+}
+
+fn restore_tentative_pin(st: &mut SharedState) -> Option<String> {
+    if !st.pending_pin_active {
+        return None;
+    }
+    st.pending_pin_active = false;
+    st.pending_pin_gen += 1;
+    st.last_pin_drop = None;
+    if let Some(prev) = st.pin_before_drop.take() {
+        st.pin = prev;
+    }
+    st.pin_label_gen += 1;
+    Some(st.pin_label_before_drop.clone())
+}
+
+/// Commit a tentative pin after the double-tap window
+/// (v0.3.32): toast + reverse-geocode label only happen
+/// here, so a gesture that cancels the commit leaves no
+/// "Pin dropped." toast and no stray label either. The pin
+/// itself was visible from the tap, so single-tap feedback
+/// is still instant; only the announcement waits 520ms.
+fn commit_pending_pin(
+    weak: Weak<AppWindow>,
+    state: Arc<Mutex<SharedState>>,
+    gen: u64,
+    lat: f64,
+    lon: f64,
+) {
+    let Some(ui) = weak.upgrade() else { return };
+    {
+        let mut st = state.lock().unwrap();
+        if st.pending_pin_gen != gen || !st.pending_pin_active {
+            return;
+        }
+        // v0.3.33: a second finger arrived inside the commit
+        // window (pinch starting as a tap): restore exactly,
+        // no toast, no label.
+        if multitouch_suppresses_pin(&st) {
+            let label = restore_tentative_pin(&mut st);
+            drop(st);
+            if let Some(label) = label {
+                ui.set_location_label(label.into());
+            }
+            if ui.get_toast() == "Pin dropped." {
+                ui.set_toast("".into());
+            }
+            set_pin_ui(&ui, &state.lock().unwrap());
+            return;
+        }
+        st.pending_pin_active = false;
+        st.last_pin_drop = None;
+        st.pin_before_drop = None;
+    }
+    ui.set_share_just_succeeded(false);
+    ui.set_toast("Pin dropped.".into());
+    let label_gen = {
+        let mut st = state.lock().unwrap();
+        st.pin_label_gen += 1;
+        st.pin_label_gen
+    };
+    std::thread::spawn(move || {
+        let label = reverse_geocode_cached(lat, lon)
+            .unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
+        let _ = slint::invoke_from_event_loop(move || {
+            if state.lock().unwrap().pin_label_gen != label_gen {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_location_label(label.into());
+            }
+        });
+    });
+}
+
 fn animate_zoom_to(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, new_zoom: u8) {
+    if crate::maplibre::active() {
+        let (lat, lon) = {
+            let mut st = state.lock().unwrap();
+            st.zoom = new_zoom;
+            (st.centre_lat, st.centre_lon)
+        };
+        crate::maplibre::fly_to(lat, lon, new_zoom as f64);
+        return;
+    }
     animate_zoom_to_from(weak, state, new_zoom, None);
 }
 
@@ -1821,6 +2247,19 @@ fn step_zoom_scale(
 /// A drag cancels it outright (see on_pan_map_by): the finger
 /// always wins over a programmatic move.
 fn start_centre_anim(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, to_lat: f64, to_lon: f64) {
+    if crate::maplibre::active() {
+        let zoom = {
+            let mut st = state.lock().unwrap();
+            st.centre_lat = to_lat;
+            st.centre_lon = to_lon;
+            st.zoom
+        };
+        crate::maplibre::fly_to(to_lat, to_lon, zoom as f64);
+        if let Some(ui) = weak.upgrade() {
+            set_pin_ui(&ui, &state.lock().unwrap());
+        }
+        return;
+    }
     if let Some(ui) = weak.upgrade() {
         cancel_fling(&ui, &state);
     }
@@ -1918,39 +2357,27 @@ fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, gener
             return;
         }
     }
-    ui.set_tiles_b_opacity(1.0);
-    let w2 = weak.clone();
-    let s2 = state.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(170));
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = w2.upgrade() else { return };
-            {
-                let mut st = s2.lock().unwrap();
-                if st.tile_generation != generation || !st.zoom_animating {
-                    return;
-                }
-                st.zoom_animating = false;
-                st.zoom_anim_start = st.zoom;
-            }
-            // A takes B's tiles as a FRESH model, so later B
-            // updates never touch A; the scale resets to 1.0
-            // under the opaque B layer.
-            let b_tiles: Vec<MapTile> = ui.get_map_tiles_b().iter().collect();
-            ui.set_map_tiles_a(ModelRc::new(VecModel::from(b_tiles)));
-            ui.set_zoom_scale_a(1.0);
-            prefetch_tiles(w2.clone(), s2.clone());
-            let w3 = w2.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(170));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w3.upgrade() {
-                        ui.set_tiles_b_opacity(0.0);
-                    }
-                });
-            });
-        });
-    });
+    // v0.3.33 photo-smooth refine: layer B cells were held
+    // in the pending queue while A scaled under the fingers;
+    // apply them ALL in one batch now, then swap A/B and
+    // reset scale in the same frame. No crossfade ghosting,
+    // no per-cell pop, no 170ms sleep — B is geographically
+    // aligned with scaled A, only crisper.
+    flush_cell_updates(weak.clone(), state.clone(), true);
+    {
+        let mut st = state.lock().unwrap();
+        if st.tile_generation != generation || !st.zoom_animating {
+            return;
+        }
+        st.zoom_animating = false;
+        st.zoom_anim_start = st.zoom;
+        st.model_keys_a = st.model_keys_b.clone();
+    }
+    let b_tiles: Vec<MapTile> = ui.get_map_tiles_b().iter().collect();
+    ui.set_map_tiles_a(ModelRc::new(VecModel::from(b_tiles)));
+    ui.set_zoom_scale_a(1.0);
+    ui.set_tiles_b_opacity(0.0);
+    prefetch_tiles(weak, state);
 }
 
 /// Prefetch the tiles the next move is likely to need (v0.3.6,
@@ -1966,74 +2393,99 @@ fn finish_zoom_swap(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>, gener
 /// ring is new — the old version only prefetched zoom+-1, so a
 /// pan to fresh ground always fetched cold. Skipped when the
 /// in-memory cache is already nearly full.
-fn prefetch_tiles(_weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
-    let (lat, lon, zoom, rows, cols, theme, render_px, px_per_logical) = {
+fn prefetch_tiles(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
+    // v0.3.32 idle-only prefetch. The old version ran after
+    // EVERY refresh (centre animation: every 16ms), queued the
+    // ring PLUS both neighbouring zooms' full grids (~110 cell
+    // renders at ~47ms each = ~5s of CPU per view), and never
+    // cancelled when the view moved — background rendering
+    // saturated the phone exactly while Yaro was panning and
+    // zooming. That is the sluggish/jittery root cause.
+    // Now: wait for 900ms of quiet, skip if a gesture is
+    // active or the view changed or this view already
+    // prefetched, render only the same-zoom ring (pan headroom)
+    // plus the zoom+1 centre 3x3 (double-tap headroom), two
+    // workers, aborting the moment the generation moves.
+    let (generation, view_key) = {
         let s = state.lock().unwrap();
         (
-            s.centre_lat, s.centre_lon, s.zoom, s.tile_rows, s.tile_cols, s.theme,
-            s.render_px, s.px_per_logical,
+            s.tile_generation,
+            (
+                (s.centre_lat * 1000.0) as i64,
+                (s.centre_lon * 1000.0) as i64,
+                s.zoom,
+                s.theme.as_u8(),
+            ),
         )
     };
-    let bucket = k_bucket(px_per_logical);
-    if state.lock().unwrap().tile_cache.len() > 64 {
-        return;
-    }
-    // v0.3.29: prefetch rendered cells at the current theme, so
-    // a pan/zoom lands on sharp vector cells. Source vector
-    // tiles are shared between cells and cached on disk, so
-    // this stays inside OpenFreeMap ambient-cache guidance.
-    let mut targets: Vec<(u8, u32, u32)> = Vec::new();
-    let add = |targets: &mut Vec<(u8, u32, u32)>, z: u8, x: u32, y: u32| {
-        if cached_tile(&state.lock().unwrap(), z, x, y, theme, bucket).is_none()
-            && !targets.contains(&(z, x, y))
-        {
-            targets.push((z, x, y));
+    {
+        let mut s = state.lock().unwrap();
+        if s.last_prefetch_view == Some(view_key) || s.tile_cache.len() > 56 {
+            return;
         }
-    };
-    // Same-zoom ring: one tile out on every side of the current
-    // grid (rows+2 x cols+2 covers the ring; current cells are
-    // already cached so add() skips them).
-    for (x, y) in tile_grid_centred_cols(lat, lon, zoom, rows + 2, cols + 2) {
-        add(&mut targets, zoom, x, y);
+        s.last_prefetch_view = Some(view_key);
     }
-    for z in [zoom.saturating_sub(1), zoom.saturating_add(1)] {
-        if z < 3 || z > 19 || z == zoom {
-            continue;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let (lat, lon, zoom, rows, cols, theme, render_px, px_per_logical) = {
+            let s = state.lock().unwrap();
+            if s.tile_generation != generation || s.map_gesture_active {
+                return;
+            }
+            (
+                s.centre_lat, s.centre_lon, s.zoom, s.tile_rows, s.tile_cols, s.theme,
+                s.render_px, s.px_per_logical,
+            )
+        };
+        let bucket = k_bucket(px_per_logical);
+        let mut targets: Vec<(u8, u32, u32)> = Vec::new();
+        let mut add = |targets: &mut Vec<(u8, u32, u32)>, z: u8, x: u32, y: u32| {
+            if cached_tile(&state.lock().unwrap(), z, x, y, theme, bucket).is_none()
+                && !targets.contains(&(z, x, y))
+            {
+                targets.push((z, x, y));
+            }
+        };
+        for (x, y) in tile_grid_centred_cols(lat, lon, zoom, rows + 2, cols + 2) {
+            add(&mut targets, zoom, x, y);
         }
-        for (x, y) in tile_grid_centred_cols(lat, lon, z, rows, cols) {
-            add(&mut targets, z, x, y);
+        if zoom < 19 {
+            for (x, y) in tile_grid_centred_cols(lat, lon, zoom + 1, 3, 5) {
+                add(&mut targets, zoom + 1, x, y);
+            }
         }
-    }
-    if targets.is_empty() {
-        return;
-    }
-    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(targets)));
-    let workers = 3.min(queue.lock().unwrap().len());
-    for _ in 0..workers {
-        let s2 = state.clone();
-        let q2 = queue.clone();
-        std::thread::spawn(move || loop {
-            let next = {
-                let mut q = q2.lock().unwrap();
-                q.pop_front()
-            };
-            let Some((z, x, y)) = next else { break };
-            if s2.lock().unwrap().tile_cache.len() >= MAX_MEMORY_TILES {
-                break;
-            }
-            if cached_tile(&s2.lock().unwrap(), z, x, y, theme, bucket).is_some() {
-                continue;
-            }
-            // Disk first (cached_display_tile), network only on
-            // a real miss — prefetch must not re-download what
-            // the smart cache already holds.
-            let tile = cached_display_tile(theme, z, x, y, render_px, px_per_logical)
-                .or_else(|| fetch_display_tile(theme, z, x, y, render_px, px_per_logical));
-            if let Some(tile) = tile {
-                store_tile(&mut s2.lock().unwrap(), z, x, y, theme, bucket, tile);
-            }
-        });
-    }
+        targets.truncate(40);
+        if targets.is_empty() {
+            return;
+        }
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(targets)));
+        for _ in 0..2 {
+            let s2 = state.clone();
+            let q2 = queue.clone();
+            std::thread::spawn(move || loop {
+                let next = { q2.lock().unwrap().pop_front() };
+                let Some((z, x, y)) = next else { break };
+                {
+                    let s = s2.lock().unwrap();
+                    if s.tile_generation != generation
+                        || s.map_gesture_active
+                        || s.tile_cache.len() >= MAX_MEMORY_TILES
+                    {
+                        break;
+                    }
+                }
+                if cached_tile(&s2.lock().unwrap(), z, x, y, theme, bucket).is_some() {
+                    continue;
+                }
+                let tile = cached_display_tile(theme, z, x, y, render_px, px_per_logical)
+                    .or_else(|| fetch_display_tile(theme, z, x, y, render_px, px_per_logical));
+                if let Some(tile) = tile {
+                    store_tile(&mut s2.lock().unwrap(), z, x, y, theme, bucket, tile);
+                }
+            });
+        }
+        let _ = weak;
+    });
 }
 
 /// Create the window, wire every callback, load the first tiles,
@@ -2456,6 +2908,9 @@ fn check_incoming_link(weak: Weak<AppWindow>, state: Arc<Mutex<SharedState>>) {
 }
 
 pub fn run_ui() {
+    // v0.3.33: warm tile template + HTTP client in parallel
+    // with window creation; first fetch must not wait on it.
+    crate::vector::warm_tile_pipeline();
     let ui = AppWindow::new().expect("create AppWindow");
     // Desktop visual checks only: open the window at a phone
     // size (e.g. QUESTDROP_DESKTOP_SIZE=480x900). On Android the
@@ -2469,6 +2924,7 @@ pub fn run_ui() {
     }
     let state = Arc::new(Mutex::new(SharedState::default()));
     let weak = ui.as_weak();
+    ui.set_maplibre_active(crate::maplibre::active());
 
     // v0.3.29 vector map theme: remembered choice, night on
     // first run (Yaro's lead favourite).
@@ -2476,6 +2932,7 @@ pub fn run_ui() {
         let theme = load_map_theme().unwrap_or(MapTheme::Night);
         state.lock().unwrap().theme = theme;
         ui.set_map_night(theme == MapTheme::Night);
+        crate::maplibre::set_theme(theme == MapTheme::Night);
         eprintln!("[tile] map theme {}", theme.name());
     }
 
@@ -2822,30 +3279,39 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_map_pointer_down(move |fx, fy, px, py| {
+            #[cfg(debug_assertions)]
             eprintln!("[hit] map-touch down fx={fx:.3} fy={fy:.3}");
+            crate::maplibre::forward_touch(0, fx, fy);
             // v0.3.27: feed the gesture classifier — this press
             // may become a pin ONLY if it stays a clean tap.
             let armed = {
                 let mut st = s.lock().unwrap();
+                st.map_gesture_active = true;
                 if st.gesture.down(px as f64, py as f64) {
                     st.press_at = Some(std::time::Instant::now());
                 } else {
                     st.press_at = None;
                 }
-                // v0.3.31: a press inside the double-tap window
-                // near the last drop arms one-finger zoom-drag.
-                // A plain release still zooms one step via
-                // drop-pin-at; a vertical drag zooms
-                // continuously instead (Google Maps style).
+                // v0.3.32: 500ms / 48px, measured to this PRESS
+                // (was 400ms / ~14px release-to-release — a held
+                // or thumb-offset second tap missed the window
+                // and dropped a pin instead of zooming).
                 let armed = match st.last_pin_drop {
-                    Some((when, lfx, lfy)) => is_double_tap(
-                        Some((when, lfx, lfy)),
+                    Some((when, _, _, lpx, lpy)) => is_double_tap_px(
                         when.elapsed().as_millis(),
-                        fx as f64,
-                        fy as f64,
+                        px - lpx,
+                        py - lpy,
                     ),
                     None => false,
                 };
+                if armed {
+                    // Hold the tentative pin uncommitted until
+                    // this gesture resolves as zoom or release.
+                    st.pending_pin_gen += 1;
+                }
+                if armed {
+                    st.maplibre_last_zoom_scale = 1.0;
+                }
                 st.zoom_drag = if armed {
                     Some((py, fx as f64, fy as f64, st.zoom, false))
                 } else {
@@ -2871,6 +3337,19 @@ pub fn run_ui() {
         let s = state.clone();
         let w = weak.clone();
         ui.on_map_gesture_moved(move |px, py| {
+            // v0.3.34: forward pan moves to MapLibre; one-finger
+            // zoom-drag instead drives continuous zoomBy.
+            if crate::maplibre::active() {
+                if let Some(ui) = w.upgrade() {
+                    let (win_w, win_h) = logical_window_size(&ui);
+                    let zooming = s.lock().unwrap().zoom_drag
+                        .map(|(_, _, _, _, a)| a).unwrap_or(false);
+                    if !zooming && win_w > 0.0 && win_h > 0.0 {
+                        crate::maplibre::forward_touch(2, px / win_w, py / win_h);
+                    }
+                }
+            }
+            let mut restored_label: Option<String> = None;
             let (scale, activated) = {
                 let mut st = s.lock().unwrap();
                 st.gesture.moved(px as f64, py as f64);
@@ -2883,14 +3362,8 @@ pub fn run_ui() {
                             let first = !was_active;
                             st.zoom_drag = Some((start_py, fx, fy, start_zoom, true));
                             if first {
-                                // Zooming never moves a pin: undo
-                                // the first tap's drop, exactly
-                                // like plain double-tap.
-                                st.last_pin_drop = None;
-                                if let Some(prev) = st.pin_before_drop.take() {
-                                    st.pin = prev;
-                                }
-                                st.pin_label_gen += 1;
+                                // Zooming never leaves a pin.
+                                restored_label = restore_tentative_pin(&mut st);
                             }
                             let lo = 2f32.powi(3 - start_zoom as i32).max(0.2);
                             let hi = 2f32.powi(19 - start_zoom as i32).min(5.0);
@@ -2906,19 +3379,57 @@ pub fn run_ui() {
                 if let Some(ui) = w.upgrade() {
                     if activated {
                         ui.set_map_zoom_drag_active(true);
+                        if let Some(label) = restored_label {
+                            ui.set_location_label(label.into());
+                        }
+                        if ui.get_toast() == "Pin dropped." {
+                            ui.set_toast("".into());
+                        }
                         set_pin_ui(&ui, &s.lock().unwrap());
                     }
                     ui.set_pinch_scale(scale);
+                    if crate::maplibre::active() {
+                        // Continuous fractional zoom anchored at
+                        // the tap: delta from previous live scale.
+                        let prev = s.lock().unwrap().pinch_live_scale;
+                        let _ = prev;
+                    }
+                }
+            }
+            if let Some(scale) = scale {
+                if crate::maplibre::active() {
+                    let (fx, fy, last) = {
+                        let mut st = s.lock().unwrap();
+                        let last = st.maplibre_last_zoom_scale;
+                        st.maplibre_last_zoom_scale = scale;
+                        let (_, fx, fy, _, _) = st.zoom_drag.unwrap_or((0.0, 0.5, 0.5, st.zoom, true));
+                        (fx, fy, last)
+                    };
+                    if last > 0.0 && scale > 0.0 {
+                        crate::maplibre::zoom_by(
+                            (scale / last).log2() as f64, fx as f32, fy as f32);
+                    }
                 }
             }
         });
     }
     {
         let s = state.clone();
+        let w = weak.clone();
         ui.on_map_gesture_cancel(move || {
-            let mut st = s.lock().unwrap();
-            st.gesture.cancel();
-            st.press_at = None;
+            crate::maplibre::forward_touch(3, 0.5, 0.5);
+            let label = {
+                let mut st = s.lock().unwrap();
+                st.gesture.cancel();
+                st.press_at = None;
+                st.map_gesture_active = false;
+                st.zoom_drag = None;
+                restore_tentative_pin(&mut st)
+            };
+            if let (Some(ui), Some(label)) = (w.upgrade(), label) {
+                ui.set_location_label(label.into());
+                set_pin_ui(&ui, &s.lock().unwrap());
+            }
         });
     }
     // v0.3.30: EVERY map release that is not a tap reports here
@@ -2930,7 +3441,16 @@ pub fn run_ui() {
     // drop a pin, and it judges its own release.
     {
         let s = state.clone();
+        let w = weak.clone();
         ui.on_map_pointer_up(move |px, py| {
+            if crate::maplibre::active() {
+                if let Some(ui) = w.upgrade() {
+                    let (win_w, win_h) = logical_window_size(&ui);
+                    if win_w > 0.0 && win_h > 0.0 {
+                        crate::maplibre::forward_touch(1, px / win_w, py / win_h);
+                    }
+                }
+            }
             let mut st = s.lock().unwrap();
             let duration_ms = st
                 .press_at
@@ -2939,7 +3459,7 @@ pub fn run_ui() {
                 .unwrap_or(u128::MAX);
             let outcome = st.gesture.up(px as f64, py as f64, duration_ms);
             st.zoom_drag = None;
-            eprintln!("[hit] map-pointer-up outcome={outcome:?}");
+            st.map_gesture_active = false;
         });
     }
 
@@ -3102,85 +3622,66 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_drop_pin_at(move |fx, fy, px, py| {
-            // v0.3.15 [hit] log: the tap's fractions as Slint
-            // delivered them, BEFORE any double-tap / pin math.
-            // Together with the backend [touch] log and the
-            // [focus] log, this names the recipient of a tap:
-            // a top-edge search tap that reaches the map logs
-            // here (and drops a pin); one that reaches the
-            // search logs [focus] instead; one that logs
-            // neither never reached Slint dispatch at all.
+            #[cfg(debug_assertions)]
             eprintln!("[hit] drop-pin-at fx={fx:.3} fy={fy:.3}");
-            // v0.3.27 HEADLINE GATE: a pin drops ONLY on a clean
-            // tap. The classifier has seen the press, every move,
-            // and any pinch/second finger; the release position
-            // and duration are judged here. Pan, pinch, zoom,
-            // long-press, and release-without-press (Leave room
-            // release-through) all stop here — no pin moves.
-            {
+            crate::maplibre::forward_touch(1, fx, fy);
+            // v0.3.32: an ARMED press (second press inside the
+            // double-tap window, near the tentative pin) is a
+            // zoom gesture on release — whatever its duration
+            // or small travel. Before, a held second tap failed
+            // the clean-tap duration gate and the first tap's
+            // pin simply stayed: "leaving pins... it's a
+            // gesture not a single tap".
+            let armed = {
                 let mut st = s.lock().unwrap();
+                st.map_gesture_active = false;
                 let duration_ms = st
                     .press_at
                     .take()
                     .map(|t| t.elapsed().as_millis())
                     .unwrap_or(u128::MAX);
                 let outcome = st.gesture.up(px as f64, py as f64, duration_ms);
-                if outcome != GestureOutcome::CleanTap {
+                let armed = matches!(st.zoom_drag, Some((_, _, _, _, false)));
+                if armed {
+                    st.zoom_drag = None;
+                    true
+                } else if outcome != GestureOutcome::CleanTap {
                     eprintln!("[hit] drop-pin-at rejected: {outcome:?}");
                     return;
+                } else {
+                    false
                 }
-            }
-            // v0.3.25 small tweak: a room load (OPEN ROOM fires
-            // on press) suppresses the pin-drop its finger
-            // release would otherwise land on the creator map.
+            };
             {
                 let mut st = s.lock().unwrap();
+                // v0.3.33: multi-touch truth beats every other
+                // signal. A release that arrives while two
+                // fingers exist (or just lifted) is part of a
+                // pinch, never a tap — no pin, no zoom, no
+                // toast. One touch, one tap, only.
+                if multitouch_suppresses_pin(&st) {
+                    return;
+                }
                 if let Some(until) = st.suppress_pin_until {
-                    if std::time::Instant::now() < until {
-                        st.suppress_pin_until = None;
+                    if std::time::Instant::now() < until && !armed {
+                        // Do NOT clear while active: a pinch
+                        // lifts fingers one at a time and the
+                        // first release must not consume the
+                        // suppression for the second.
                         return;
                     }
                     st.suppress_pin_until = None;
                 }
             }
             if let Some(ui) = w.upgrade() {
-                // v0.3.8: a second tap within 400ms at the same
-                // spot is a DOUBLE-TAP, not a second pin — zoom
-                // in one step instead (the top bar's + / -
-                // buttons are gone, so this and pinch are the
-                // only zoom paths). The pin from the first tap
-                // is already exactly where the finger was, so
-                // nothing is re-dropped; the guard is cleared
-                // so the next tap is a fresh single tap again.
-                let double_tap = {
-                    let st = s.lock().unwrap();
-                    match st.last_pin_drop {
-                        Some((when, lfx, lfy)) => is_double_tap(
-                            Some((when, lfx, lfy)),
-                            when.elapsed().as_millis(),
-                            fx as f64,
-                            fy as f64,
-                        ),
-                        None => false,
-                    }
-                };
-                if double_tap {
-                    // v0.3.27: zooming must NEVER move a pin. The
-                    // first tap already dropped it; put it back
-                    // exactly where it was (or remove it if there
-                    // was none), then zoom toward the tap point
-                    // like a photo viewer.
+                if armed {
+                    // Double-tap: restore the tentative pin
+                    // exactly, clear any pin toast, zoom toward
+                    // the tap. No pin, no toast, no label change.
                     let (target, label) = {
                         let mut st = s.lock().unwrap();
-                        st.last_pin_drop = None;
-                        if let Some(prev) = st.pin_before_drop.take() {
-                            st.pin = prev;
-                        }
-                        st.pin_label_gen += 1;
-                        let label = st.pin_label_before_drop.clone();
-                        // Focal zoom: shift the centre halfway
-                        // toward the tap so the tapped spot stays
-                        // under the finger at the new zoom.
+                        let label = restore_tentative_pin(&mut st)
+                            .unwrap_or_else(|| st.pin_label_before_drop.clone());
                         let (lat, lon) = latlon_from_map_fraction_centred_sized(
                             st.centre_lat,
                             st.centre_lon,
@@ -3195,29 +3696,33 @@ pub fn run_ui() {
                         (next_zoom(st.zoom, 1), label)
                     };
                     ui.set_location_label(label.into());
+                    if ui.get_toast() == "Pin dropped." {
+                        ui.set_toast("".into());
+                    }
                     set_pin_ui(&ui, &s.lock().unwrap());
-                    animate_zoom_to(w.clone(), s.clone(), target);
+                    if crate::maplibre::active() {
+                        // MapLibre's own double-tap detector
+                        // (forwarded down/up pairs) zooms
+                        // continuously; camera poll syncs state.
+                        let mut st = s.lock().unwrap();
+                        st.zoom = target;
+                        st.maplibre_last_zoom_scale = 1.0;
+                    } else {
+                        animate_zoom_to(w.clone(), s.clone(), target);
+                    }
                     return;
                 }
-                let (lat, lon) = {
+                // Single clean tap: pin shows NOW (tentative),
+                // commit (toast + label) after the double-tap
+                // window — see commit_pending_pin.
+                let (lat, lon, gen) = {
                     let mut st = s.lock().unwrap();
-                    // Snapshot for double-tap restore (above).
                     st.pin_before_drop = Some(st.pin);
                     st.pin_label_before_drop = ui.get_location_label().to_string();
                     st.last_pin_drop =
-                        Some((std::time::Instant::now(), fx as f64, fy as f64));
-                    // v0.3.15: CENTRED math for the centred grid
-                    // — a tap's lat/lon is measured from the
-                    // screen centre over the VISIBLE height in
-                    // tiles, not `tile_rows`. The old row-aware
-                    // math stretched every tap ~2 tiles south
-                    // of the street the pin visibly sat on
-                    // (Ramus 0.3.14: pin next to NW 29th/30th,
-                    // label "318, Northwest 10th Street").
-                    // Dropping a pin also clears a stale share
-                    // error (the pin was the missing field) —
-                    // see build_shared_room.
-                    let (lat, lon) = latlon_from_map_fraction_centred_sized(
+                        Some((std::time::Instant::now(), fx as f64, fy as f64, px, py));
+                    let (lat, lon) = crate::maplibre::unproject(fx, fy)
+                        .unwrap_or_else(|| latlon_from_map_fraction_centred_sized(
                         st.centre_lat,
                         st.centre_lon,
                         st.zoom,
@@ -3225,37 +3730,21 @@ pub fn run_ui() {
                         st.map_visible_height_tiles as f64,
                         fx as f64,
                         fy as f64,
-                    );
+                    ));
                     st.pin = Some((lat, lon));
-                    (lat, lon)
+                    st.pending_pin_active = true;
+                    st.pending_pin_gen += 1;
+                    (lat, lon, st.pending_pin_gen)
                 };
                 set_pin_ui(&ui, &s.lock().unwrap());
                 ui.set_share_error("".into());
                 ui.set_share_missing("".into());
-                // v0.3.7: a new pin starts the next quest —
-                // the post-share success line goes back to
-                // the hint.
-                ui.set_share_just_succeeded(false);
-                ui.set_toast("Pin dropped.".into());
-                let gen = {
-                    let mut st = s.lock().unwrap();
-                    st.pin_label_gen += 1;
-                    st.pin_label_gen
-                };
                 let w2 = w.clone();
                 let s2 = s.clone();
-                std::thread::spawn(move || {
-                    let label = reverse_geocode_cached(lat, lon);
-                    let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if s2.lock().unwrap().pin_label_gen != gen {
-                            return;
-                        }
-                        if let Some(ui) = w2.upgrade() {
-                            ui.set_location_label(label.into());
-                        }
-                    });
-                });
+                slint::Timer::single_shot(
+                    std::time::Duration::from_millis(520),
+                    move || commit_pending_pin(w2, s2, gen, lat, lon),
+                );
             }
         });
     }
@@ -3294,9 +3783,17 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_pan_map_by(move |dfx, dfy| {
-            // v0.3.15 [hit] log: the drag fractions as Slint
-            // delivered them (see drop-pin-at above).
+            #[cfg(debug_assertions)]
             eprintln!("[hit] pan-map-by dfx={dfx:.3} dfy={dfy:.3}");
+            if crate::maplibre::active() {
+                // Forwarded MotionEvents already pan MapLibre
+                // 1:1 with native fling; centre syncs by poll.
+                if let Some(ui) = w.upgrade() {
+                    ui.set_map_pan_offset_x(0.0);
+                    ui.set_map_pan_offset_y(0.0);
+                }
+                return;
+            }
             {
                 let mut st = s.lock().unwrap();
                 // v0.3.22: a drag cancels an in-flight centre
@@ -3357,7 +3854,9 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_pan_released(move || {
-            start_fling(w.clone(), s.clone());
+            if !crate::maplibre::active() {
+                start_fling(w.clone(), s.clone());
+            }
         });
     }
     {
@@ -3389,15 +3888,26 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_pinch_started(move || {
-            {
+            let label = {
                 let mut st = s.lock().unwrap();
                 st.pinch_start_zoom = Some(st.zoom);
                 st.pinch_last_zoom = st.zoom;
                 st.pinch_live_scale = 1.0;
-                st.gesture.pinch_started();
-                st.press_at = None;
-            }
+                st.maplibre_last_zoom_scale = 1.0;
+                crate::maplibre::forward_touch(3, 0.5, 0.5);
+                st.map_gesture_active = true;
+                // A pinch right after a tap is a zoom, not a
+                // pin: poison + undo the tentative drop.
+                poison_pin_for_multitouch(&mut st)
+            };
             if let Some(ui) = w.upgrade() {
+                if let Some(label) = label {
+                    ui.set_location_label(label.into());
+                    if ui.get_toast() == "Pin dropped." {
+                        ui.set_toast("".into());
+                    }
+                    set_pin_ui(&ui, &s.lock().unwrap());
+                }
                 cancel_fling(&ui, &s);
             }
         });
@@ -3405,7 +3915,20 @@ pub fn run_ui() {
     {
         let w = weak.clone();
         let s = state.clone();
-        ui.on_pinch_updated(move |scale| {
+        ui.on_pinch_updated(move |scale, cfx, cfy| {
+            if crate::maplibre::active() {
+                let last = {
+                    let mut st = s.lock().unwrap();
+                    let last = st.maplibre_last_zoom_scale;
+                    st.maplibre_last_zoom_scale = scale;
+                    st.pinch_live_scale = scale;
+                    last
+                };
+                if last > 0.0 && scale > 0.0 {
+                    crate::maplibre::zoom_by((scale / last).log2() as f64, cfx.clamp(0.0, 1.0), cfy.clamp(0.0, 1.0));
+                }
+                return;
+            }
             let clamped = {
                 let mut st = s.lock().unwrap();
                 let start = st.pinch_start_zoom.unwrap_or(st.zoom);
@@ -3432,9 +3955,19 @@ pub fn run_ui() {
                 let live = st.pinch_live_scale;
                 st.pinch_live_scale = 1.0;
                 st.gesture.pinch_ended();
+                st.map_gesture_active = false;
+                st.multi_touch_active = false;
+                st.last_multi_touch_at = Some(std::time::Instant::now());
                 (pinch_target_zoom(start, live), live)
             };
-            animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
+            if crate::maplibre::active() {
+                let mut st = s.lock().unwrap();
+                st.zoom = target;
+                st.maplibre_last_zoom_scale = 1.0;
+                crate::maplibre::forward_touch(3, 0.5, 0.5);
+            } else {
+                animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
+            }
         });
     }
     // --- v0.3.31 one-finger zoom-drag release: commit the
@@ -3449,6 +3982,7 @@ pub fn run_ui() {
                 let (_, fx, fy, start_zoom, _) = st.zoom_drag.take().unwrap_or((0.0, 0.5, 0.5, st.zoom, true));
                 let live = st.pinch_live_scale;
                 st.pinch_live_scale = 1.0;
+                st.map_gesture_active = false;
                 (pinch_target_zoom(start_zoom, live), live, fx, fy, start_zoom)
             };
             if let Some(ui) = w.upgrade() {
@@ -3470,7 +4004,13 @@ pub fn run_ui() {
                 st.centre_lat = lat;
                 st.centre_lon = lon;
             }
-            animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
+            if crate::maplibre::active() {
+                let mut st = s.lock().unwrap();
+                st.zoom = target;
+                st.maplibre_last_zoom_scale = 1.0;
+            } else {
+                animate_zoom_to_from(w.clone(), s.clone(), target, Some(live));
+            }
         });
     }
     // --- retry tiles after a load failure (v0.3.3) ---
@@ -3936,6 +4476,7 @@ pub fn run_ui() {
                 };
                 save_map_theme(theme);
                 ui.set_map_night(theme == MapTheme::Night);
+                crate::maplibre::set_theme(theme == MapTheme::Night);
                 ui.set_menu_open(false);
                 eprintln!("[tile] map theme -> {}", theme.name());
                 refresh_tiles(w.clone(), s.clone());
@@ -3971,6 +4512,71 @@ pub fn run_ui() {
         i_slint_backend_android_activity::set_back_fallback(Box::new(move || {
             w.upgrade().map(|ui| ui.invoke_handle_back()).unwrap_or(false)
         }));
+    }
+
+    // v0.3.33: OS-level multi-touch hook (vendored backend
+    // change 4). The backend calls this BEFORE dispatching
+    // each touch to Slint, with the MotionEvent pointer
+    // count. The moment a second finger exists, every pin
+    // path is poisoned synchronously under the state lock —
+    // so no later release, however Slint routes it, can drop
+    // or commit a pin. UI restoration (label/pin/toast) is
+    // queued to the event loop; the state gate is already
+    // in force before that runs.
+    #[cfg(target_os = "android")]
+    {
+        let w = weak.clone();
+        let s = state.clone();
+        i_slint_backend_android_activity::set_multitouch_hook(Box::new(
+            move |action: u8, pointers: usize| {
+                let restored_label = {
+                    let mut st = s.lock().unwrap();
+                    match action {
+                        // Additional finger down, or any event
+                        // reporting 2+ pointers: pinch truth.
+                        1 => poison_pin_for_multitouch(&mut st),
+                        _ if pointers >= 2 => poison_pin_for_multitouch(&mut st),
+                        // One of several lifts: still multi
+                        // until the last finger is up.
+                        2 => {
+                            st.last_multi_touch_at =
+                                Some(std::time::Instant::now());
+                            None
+                        }
+                        // Last finger up / cancel: multi ends,
+                        // suppression window starts now.
+                        3 | 4 => {
+                            if st.multi_touch_active {
+                                st.last_multi_touch_at =
+                                    Some(std::time::Instant::now());
+                            }
+                            st.multi_touch_active = false;
+                            None
+                        }
+                        // Fresh first finger: single touch.
+                        _ => {
+                            st.multi_touch_active = false;
+                            None
+                        }
+                    }
+                };
+                if let Some(label) = restored_label {
+                    let w2 = w.clone();
+                    let s2 = s.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w2.upgrade() {
+                            ui.set_location_label(label.into());
+                            if ui.get_toast() == "Pin dropped." {
+                                ui.set_toast("".into());
+                            }
+                            ui.set_map_zoom_drag_armed(false);
+                            ui.set_map_zoom_drag_active(false);
+                            set_pin_ui(&ui, &s2.lock().unwrap());
+                        }
+                    });
+                }
+            },
+        ));
     }
 
     // v0.3.25: a share link that launched the app loads its
@@ -4035,6 +4641,56 @@ pub fn run_ui() {
                     refresh_tiles(w.clone(), s.clone());
                     if let Some(ui) = w.upgrade() {
                         set_pin_ui(&ui, &s.lock().unwrap());
+                    }
+                }
+            },
+        );
+        std::mem::forget(timer);
+    }
+
+    // v0.3.34: MapLibre camera poll — sync centre/zoom into
+    // state (search, share, last-view persistence) and push
+    // the restored last view + theme into the engine once
+    // it reports ready.
+    if crate::maplibre::active() {
+        let w = weak.clone();
+        let s = state.clone();
+        let pushed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(250),
+            move || {
+                let Some((lat, lon, zoom)) = crate::maplibre::camera() else {
+                    return;
+                };
+                if !pushed.get() {
+                    pushed.set(true);
+                    let (clat, clon, cz, night) = {
+                        let st = s.lock().unwrap();
+                        (st.centre_lat, st.centre_lon, st.zoom,
+                         st.theme == MapTheme::Night)
+                    };
+                    crate::maplibre::set_theme(night);
+                    crate::maplibre::move_to(clat, clon, cz as f64);
+                    if let Some(ui) = w.upgrade() {
+                        set_pin_ui(&ui, &s.lock().unwrap());
+                    }
+                    return;
+                }
+                let mut st = s.lock().unwrap();
+                let moved = (st.centre_lat - lat).abs() > 1e-7
+                    || (st.centre_lon - lon).abs() > 1e-7
+                    || (st.zoom as f64 - zoom).abs() > 0.01;
+                if moved && !st.map_gesture_active {
+                    st.centre_lat = lat;
+                    st.centre_lon = lon;
+                    st.zoom = zoom.round().clamp(3.0, 19.0) as u8;
+                    st.pinch_last_zoom = st.zoom;
+                    if st.last_view_saved_at.elapsed().as_secs() >= 2 {
+                        st.last_view_saved_at = std::time::Instant::now();
+                        let (la, lo, z) = (lat, lon, st.zoom);
+                        std::thread::spawn(move || save_last_view(la, lo, z));
                     }
                 }
             },
@@ -4919,5 +5575,77 @@ mod tests {
         // Label-scale bucket separates too (rotation/fold).
         assert!(cached_tile(&state, 15, 100, 200, MapTheme::Night, 12).is_none());
     }
-}
 
+    #[test]
+    fn render_px_matches_physical_cell() {
+        // Typical phone: 137 logical px at scale 2.625.
+        assert_eq!(render_px_for(137.0, 2.625), 384);
+        assert_eq!(render_px_for(160.0, 1.0), 320, "desktop floor");
+        assert_eq!(render_px_for(176.0, 3.0), 512, "cap");
+        assert_eq!(render_px_for(137.0, 2.0), 320);
+    }
+
+    #[test]
+    fn tentative_pin_restore_is_exact() {
+        // v0.3.32: double-tap / zoom-drag / pinch after a tap
+        // must leave pin, label and commit state exactly as
+        // before the tap — no pin, no toast, no label change.
+        let mut st = SharedState::default();
+        st.pin = Some((25.79, -80.13));
+        st.pin_before_drop = Some(st.pin);
+        st.pin_label_before_drop = "Old label".to_string();
+        st.pin = Some((25.80, -80.12));
+        st.pending_pin_active = true;
+        st.last_pin_drop = Some((std::time::Instant::now(), 0.5, 0.5, 240.0, 450.0));
+        let gen = st.pending_pin_gen;
+        let label = restore_tentative_pin(&mut st);
+        assert_eq!(label.as_deref(), Some("Old label"));
+        assert_eq!(st.pin, Some((25.79, -80.13)), "pin back exactly");
+        assert!(!st.pending_pin_active);
+        assert!(st.last_pin_drop.is_none());
+        assert!(st.pending_pin_gen > gen, "pending commit cancelled");
+        // Second restore is a no-op (committed pin untouched).
+        assert!(restore_tentative_pin(&mut st).is_none());
+        assert_eq!(st.pin, Some((25.79, -80.13)));
+        // No previous pin: restore removes the tentative one.
+        let mut st = SharedState::default();
+        st.pin_before_drop = Some(None);
+        st.pin = Some((25.80, -80.12));
+        st.pending_pin_active = true;
+        restore_tentative_pin(&mut st);
+        assert_eq!(st.pin, None);
+    }
+
+    #[test]
+    fn multitouch_poisons_every_pin_path() {
+        // v0.3.33: second finger = no pin drop, move, commit,
+        // or toast, during the pinch and for the suppression
+        // window after the staggered lift.
+        assert!(pin_suppressed_by_multitouch(true, None));
+        assert!(pin_suppressed_by_multitouch(false, Some(0)));
+        assert!(pin_suppressed_by_multitouch(false, Some(699)));
+        assert!(!pin_suppressed_by_multitouch(false, Some(700)));
+        assert!(!pin_suppressed_by_multitouch(false, None));
+        // Poison restores a tentative pin exactly and arms
+        // every gate at once.
+        let mut st = SharedState::default();
+        st.pin = Some((25.79, -80.13));
+        st.pin_before_drop = Some(st.pin);
+        st.pin_label_before_drop = "Old label".to_string();
+        st.pin = Some((25.80, -80.12));
+        st.pending_pin_active = true;
+        st.zoom_drag = Some((450.0, 0.5, 0.5, 15, false));
+        let label = poison_pin_for_multitouch(&mut st);
+        assert_eq!(label.as_deref(), Some("Old label"));
+        assert_eq!(st.pin, Some((25.79, -80.13)));
+        assert!(!st.pending_pin_active);
+        assert!(st.zoom_drag.is_none());
+        assert!(multitouch_suppresses_pin(&st));
+        // Even after the fingers lift, the window suppresses.
+        st.multi_touch_active = false;
+        assert!(multitouch_suppresses_pin(&st));
+        st.last_multi_touch_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(701));
+        assert!(!multitouch_suppresses_pin(&st));
+    }
+}

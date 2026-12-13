@@ -904,7 +904,7 @@ export component AppWindow inherits Window {
     // white, and the status-bar scrim had to stay a solid
     // black band — a dark seam across the day map (Ramus
     // 0.3.29). Off the creator screen the dark theme stays.
-    background: root.screen == 2 && !root.map-night ? #ffd5e2 : Theme.bg;
+    background: root.maplibre-active && root.screen == 2 ? transparent : (root.screen == 2 && !root.map-night ? #ffd5e2 : Theme.bg);
     default-font-family: "Inter";
     default-font-size: 16px;
     default-font-weight: 400;
@@ -922,6 +922,7 @@ export component AppWindow inherits Window {
     // first-run default), false = Vice City day. Rust owns the
     // choice, persists it, and re-renders cells on toggle.
     in-out property <bool> map-night: true;
+    in-out property <bool> maplibre-active: false;
     // v0.3.0 bottom sheet: false = collapsed (handle + summary
     // over the map), true = expanded (full form slides up over
     // the map). On wide screens the sheet is a right side panel.
@@ -931,7 +932,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.31";
+    in property <string> app-version: "0.3.34";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1071,7 +1072,8 @@ export component AppWindow inherits Window {
     in-out property <float> zoom-scale-a: 1.0;
     in-out property <float> pinch-scale: 1.0;
     in-out property <float> tiles-b-opacity: 0.0;
-    animate tiles-b-opacity { duration: 140ms; easing: ease-out; }
+    // v0.3.33: NO crossfade — B swaps in aligned in one
+    // frame (crossfade ghosted labels = zoom jitter).
     // v0.3.23: the "Loading map..." overlay is GONE — removed
     // entirely, not just gated. Yaro, on his real phone: "make
     // it not show at all. No loading map, nothing. We're not
@@ -1404,7 +1406,7 @@ export component AppWindow inherits Window {
     // drop-pin-at (is_double_tap) and zooms instead of
     // dropping a second pin at the same spot.
     callback pinch-started();
-    callback pinch-updated(float);
+    callback pinch-updated(float, float, float);
     callback pinch-ended();
     // v0.3.31: one-finger zoom-drag release (commit zoom).
     callback map-zoom-drag-ended();
@@ -1748,7 +1750,7 @@ export component AppWindow inherits Window {
             map-rect := Rectangle {
                 width: parent.width;
                 height: parent.height;
-                background: root.map-night ? #261642 : #ffcde2;
+                background: root.maplibre-active ? transparent : (root.map-night ? #261642 : #ffcde2);
                 clip: true;
                 // v0.3.6: the map is a TILE MODEL, not nine
                 // fixed properties. Each tile is drawn SQUARE at
@@ -1778,6 +1780,7 @@ export component AppWindow inherits Window {
                 // simply appear as they arrive over the map
                 // background or a scaled-up parent tile.
                 for tile in root.map-tiles-a: Image {
+                    visible: !root.maplibre-active;
                     source: tile.image;
                     x: (tile.x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 + root.map-pan-offset-x;
                     y: (tile.y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 + root.map-pan-offset-y;
@@ -1786,6 +1789,7 @@ export component AppWindow inherits Window {
                     image-fit: fill;
                 }
                 for tile in root.map-tiles-b: Image {
+                    visible: !root.maplibre-active;
                     source: tile.image;
                     x: tile.x + root.map-pan-offset-x;
                     y: tile.y + root.map-pan-offset-y;
@@ -1865,7 +1869,7 @@ export component AppWindow inherits Window {
                     // They scale/pan with the map exactly like
                     // the draft pin below.
                     for qpin in root.map-pins: Rectangle {
-                        visible: qpin.visible;
+                        visible: qpin.visible && !root.maplibre-active;
                         x: (parent.width * qpin.x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 - 17px + root.map-pan-offset-x;
                         y: (parent.height * qpin.y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 - 40px + root.map-pan-offset-y;
                         width: 34px;
@@ -1905,12 +1909,12 @@ export component AppWindow inherits Window {
                     // v0.3.23: the pin carries the pan offset
                     // too, so it stays glued to its street while
                     // the layer translates under the finger.
-                    if root.has-pin && root.pin-visible: GiftMark {
+                    if root.has-pin && root.pin-visible && !root.maplibre-active: GiftMark {
                         x: (parent.width * root.pin-x - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 - 26px + root.map-pan-offset-x;
                         y: (parent.height * root.pin-y - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 - 26px + root.map-pan-offset-y;
                         box-size: 52px;
                     }
-                    if root.has-pin && root.pin-visible: Rectangle {
+                    if root.has-pin && root.pin-visible && !root.maplibre-active: Rectangle {
                         x: (parent.width * root.pin-x + 14px - parent.width / 2) * root.zoom-scale-a * root.pinch-scale + parent.width / 2 + root.map-pan-offset-x;
                         y: (parent.height * root.pin-y - 34px - parent.height / 2) * root.zoom-scale-a * root.pinch-scale + parent.height / 2 + root.map-pan-offset-y;
                         width: 28px;
@@ -1987,7 +1991,7 @@ export component AppWindow inherits Window {
                             }
                             root.pinch-started();
                         }
-                        updated => { root.pinch-updated(self.scale); }
+                        updated => { root.pinch-updated(self.scale, self.center.x / map-rect.width, self.center.y / map-rect.height); }
                         ended => {
                             root.pinch-active = false;
                             // Stay invalid until the next fresh
@@ -2025,6 +2029,13 @@ export component AppWindow inherits Window {
                                 if (root.map-zoom-drag-active) {
                                     root.map-zoom-drag-ended();
                                     root.map-pointer-up(map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                } else if (root.map-zoom-drag-armed && root.map-press-active && !root.pinch-active) {
+                                    // v0.3.32: armed second press
+                                    // released without dragging =
+                                    // double-tap zoom, whatever its
+                                    // duration/small travel. Rust
+                                    // restores the tentative pin.
+                                    root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
                                 } else if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
                                     if (!root.map-dragging
                                         && map-touch.mouse-x - root.map-press-x <= 10px
@@ -2086,7 +2097,7 @@ export component AppWindow inherits Window {
                                     // v0.3.27: commit at 3/4 tile —
                                     // fewer tile-model rebuilds
                                     // mid-drag, freer movement.
-                                    if (root.map-pan-offset-x > root.map-tile-px * 0.75 || root.map-pan-offset-x < -root.map-tile-px * 0.75 || root.map-pan-offset-y > root.map-tile-px * 0.75 || root.map-pan-offset-y < -root.map-tile-px * 0.75) {
+                                    if (root.map-pan-offset-x > root.map-tile-px * 0.95 || root.map-pan-offset-x < -root.map-tile-px * 0.95 || root.map-pan-offset-y > root.map-tile-px * 0.95 || root.map-pan-offset-y < -root.map-tile-px * 0.95) {
                                         root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
                                         root.map-pan-offset-x = 0px;
                                         root.map-pan-offset-y = 0px;

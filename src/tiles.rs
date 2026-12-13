@@ -24,8 +24,12 @@ use crate::vector::{MapTheme, RenderSpec};
 pub struct GradedTile {
     pub width: u32,
     pub height: u32,
-    /// RGB8 pixels, row-major.
-    pub pixels: Vec<u8>,
+    /// RGB8 pixels, row-major. Arc so cloning a cached cell
+    /// (every pan commit clones the whole grid) is a refcount
+    /// bump, not a ~786KB memcpy per cell on the UI thread
+    /// (v0.3.32 smoothness: 40 cells x 786KB = 31MB copied per
+    /// commit was a visible hitch).
+    pub pixels: std::sync::Arc<[u8]>,
 }
 
 impl GradedTile {
@@ -61,6 +65,51 @@ pub fn tile_client() -> reqwest::blocking::Client {
 /// Render one display cell from vector data (fetching the
 /// source tile if needed). One quick retry covers a transient
 /// failure; the bridge retry loop owns the rest.
+fn bucket_for(px_per_logical: f32) -> u8 {
+    (px_per_logical * 4.0).round().clamp(1.0, 255.0) as u8
+}
+
+/// Rendered-cell disk cache lookup (v0.3.33): exact pixels
+/// from a previous launch/pan, no CPU render at all.
+fn rendered_disk_cell(
+    theme: MapTheme,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    render_px: u32,
+    px_per_logical: f32,
+) -> Option<GradedTile> {
+    let pixels = crate::cache::load_rendered_cell(
+        theme.as_u8(),
+        zoom,
+        x,
+        y,
+        bucket_for(px_per_logical),
+        render_px,
+    )?;
+    Some(GradedTile { width: render_px, height: render_px, pixels: pixels.into() })
+}
+
+fn store_rendered_disk_cell(
+    theme: MapTheme,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    render_px: u32,
+    px_per_logical: f32,
+    tile: &GradedTile,
+) {
+    crate::cache::save_rendered_cell(
+        theme.as_u8(),
+        zoom,
+        x,
+        y,
+        bucket_for(px_per_logical),
+        render_px,
+        &tile.pixels,
+    );
+}
+
 pub fn fetch_display_tile(
     theme: MapTheme,
     zoom: u8,
@@ -69,12 +118,21 @@ pub fn fetch_display_tile(
     render_px: u32,
     px_per_logical: f32,
 ) -> Option<GradedTile> {
-    let spec = RenderSpec { theme, zoom, x, y, render_px, px_per_logical };
-    if let Some(tile) = crate::vector::render_cell(&spec) {
+    if let Some(tile) = rendered_disk_cell(theme, zoom, x, y, render_px, px_per_logical) {
         return Some(tile);
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    crate::vector::render_cell(&spec)
+    let spec = RenderSpec { theme, zoom, x, y, render_px, px_per_logical };
+    let tile = match crate::vector::render_cell(&spec) {
+        Some(tile) => Some(tile),
+        None => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            crate::vector::render_cell(&spec)
+        }
+    };
+    if let Some(tile) = &tile {
+        store_rendered_disk_cell(theme, zoom, x, y, render_px, px_per_logical, tile);
+    }
+    tile
 }
 
 /// Render one display cell purely from the disk cache (no
@@ -87,8 +145,15 @@ pub fn cached_display_tile(
     render_px: u32,
     px_per_logical: f32,
 ) -> Option<GradedTile> {
+    if let Some(tile) = rendered_disk_cell(theme, zoom, x, y, render_px, px_per_logical) {
+        return Some(tile);
+    }
     let spec = RenderSpec { theme, zoom, x, y, render_px, px_per_logical };
-    crate::vector::render_cell_cached(&spec)
+    let tile = crate::vector::render_cell_cached(&spec);
+    if let Some(tile) = &tile {
+        store_rendered_disk_cell(theme, zoom, x, y, render_px, px_per_logical, tile);
+    }
+    tile
 }
 
 /// Scale a cached lower-zoom cell up as a temporary placeholder
@@ -118,7 +183,7 @@ pub fn upscale_parent_tile(parent: &GradedTile, child_x: u32, child_y: u32) -> G
             }
         }
     }
-    GradedTile { width: size as u32, height: size as u32, pixels }
+    GradedTile { width: size as u32, height: size as u32, pixels: pixels.into() }
 }
 
 /// The 3x3 grid around a centre point, in reading order.
@@ -306,7 +371,7 @@ mod tests {
         paint(&mut pixels, 128, 0, [0, 255, 0]);
         paint(&mut pixels, 0, 128, [0, 0, 255]);
         paint(&mut pixels, 128, 128, [255, 255, 0]);
-        let parent = GradedTile { width: 256, height: 256, pixels };
+        let parent = GradedTile { width: 256, height: 256, pixels: pixels.into() };
         assert_eq!(&upscale_parent_tile(&parent, 1, 0).pixels[..3], &[0, 255, 0]);
         assert_eq!(&upscale_parent_tile(&parent, 0, 1).pixels[..3], &[0, 0, 255]);
         assert_eq!(&upscale_parent_tile(&parent, 1, 1).pixels[..3], &[255, 255, 0]);

@@ -223,6 +223,132 @@ pub fn disk_vector_count() -> usize {
     list_disk_tiles().len()
 }
 
+// ------------------------------------------------------- rendered cells
+//
+// v0.3.33: rendered-cell disk cache. Before this, only the
+// source .pbf was cached — every relaunch, theme toggle back,
+// and pan revisit re-rendered all ~40 cells on CPU (the
+// "loads in super slowly" half of Yaro's report), even though
+// the exact pixels were already known. Now the rendered RGB
+// cell is stored deflated and served straight from disk.
+// Key includes theme, zoom, label-scale bucket and render
+// size, plus a style version so a style change never serves
+// stale pixels. Caps: 900 files / 64MB, LRU by mtime.
+
+pub const RENDER_CACHE_VERSION: u32 = 2;
+pub const MAX_RENDERED_CELLS: usize = 900;
+pub const MAX_RENDERED_BYTES: u64 = 64 * 1024 * 1024;
+
+fn rendered_path(theme: u8, zoom: u8, x: u32, y: u32, bucket: u8, render_px: u32) -> PathBuf {
+    cache_dir()
+        .join("rendered")
+        .join(format!("v{RENDER_CACHE_VERSION}"))
+        .join(theme.to_string())
+        .join(zoom.to_string())
+        .join(format!("{bucket}_{render_px}"))
+        .join(x.to_string())
+        .join(format!("{y}.rgbz"))
+}
+
+/// Load a rendered cell's RGB pixels from disk, if present
+/// and exactly the expected size. Corrupt entries are removed.
+pub fn load_rendered_cell(
+    theme: u8,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    bucket: u8,
+    render_px: u32,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let path = rendered_path(theme, zoom, x, y, bucket, render_px);
+    let compressed = std::fs::read(&path).ok()?;
+    let expected = (render_px as usize) * (render_px as usize) * 3;
+    let mut pixels = Vec::with_capacity(expected);
+    let mut decoder = flate2::read::DeflateDecoder::new(&compressed[..]);
+    if decoder.read_to_end(&mut pixels).is_err() || pixels.len() != expected {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(pixels)
+}
+
+/// Store a rendered cell (best effort). Eviction throttled
+/// like the vector cache.
+pub fn save_rendered_cell(
+    theme: u8,
+    zoom: u8,
+    x: u32,
+    y: u32,
+    bucket: u8,
+    render_px: u32,
+    pixels: &[u8],
+) {
+    use std::io::Write;
+    let path = rendered_path(theme, zoom, x, y, bucket, render_px);
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    if encoder.write_all(pixels).is_err() {
+        return;
+    }
+    let Ok(compressed) = encoder.finish() else { return };
+    if std::fs::write(&path, compressed).is_err() {
+        return;
+    }
+    static LAST_EVICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_secs();
+    let last = LAST_EVICT.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60 {
+        LAST_EVICT.store(now, std::sync::atomic::Ordering::Relaxed);
+        evict_rendered_if_needed();
+    }
+}
+
+fn evict_rendered_if_needed() {
+    let root = cache_dir().join("rendered");
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().map(|e| e == "rgbz").unwrap_or(false) {
+                let meta = e.metadata().ok();
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let size = meta.map(|m| m.len()).unwrap_or(0);
+                files.push((mtime, size, p));
+            }
+        }
+    }
+    let total: u64 = files.iter().map(|(_, s, _)| *s).sum();
+    if files.len() <= MAX_RENDERED_CELLS && total <= MAX_RENDERED_BYTES {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    let mut count = files.len();
+    let mut bytes = total;
+    for (_, size, path) in &files {
+        if count <= MAX_RENDERED_CELLS && bytes <= MAX_RENDERED_BYTES {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            count -= 1;
+            bytes = bytes.saturating_sub(*size);
+        }
+    }
+}
+
 // -------------------------------------------------------------- last view
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]

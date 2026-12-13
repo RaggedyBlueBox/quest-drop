@@ -17,6 +17,7 @@ pub mod clipboard;
 pub mod deeplink;
 pub mod live;
 pub mod map;
+pub mod maplibre;
 pub mod models;
 pub mod presets;
 pub mod room;

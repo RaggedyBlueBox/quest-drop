@@ -447,6 +447,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Down => {
+                            crate::multitouch_notify(0, motion_event.pointers().count());
                             let position = position_for_event(motion_event, offset, scale);
                             // v0.3.15 [touch] diagnostic log (Quest Drop):
                             // the ground truth for what Slint receives.
@@ -502,6 +503,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Up => {
+                            crate::multitouch_notify(3, motion_event.pointers().count());
                             // v0.3.15 [touch] diagnostic log (see
                             // the Down branch above): the release
                             // is the event the TextInput's Android
@@ -589,6 +591,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::PointerDown => {
+                            crate::multitouch_notify(1, motion_event.pointers().count());
                             // A second finger means no long-press.
                             self.long_press.take();
                             self.cancel_menu_on_release();
@@ -610,6 +613,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::PointerUp => {
+                            crate::multitouch_notify(2, motion_event.pointers().count());
                             let idx = motion_event.pointer_index();
                             if let Some(p) = motion_event.pointers().nth(idx) {
                                 self.window.dispatch_event(WindowEvent::internal(
@@ -635,6 +639,7 @@ impl AndroidWindowAdapter {
                             InputStatus::Handled
                         }
                         MotionAction::Cancel | MotionAction::Outside => {
+                            crate::multitouch_notify(4, motion_event.pointers().count());
                             // v0.3.15 [touch] diagnostic log (see
                             // the Down branch above): a Cancel
                             // after a Down explains a tap that

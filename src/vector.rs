@@ -642,11 +642,17 @@ fn parsed_cache_put(key: (u8, u32, u32), tile: Arc<ParsedTile>) {
     }
 }
 
-/// The tile URL template: memory, then fresh disk cache, then
-/// TileJSON discovery, then stale disk cache, then the dated
-/// fallback constant. Discovery runs at most once a day.
+/// The tile URL template (v0.3.33: never on the critical
+/// path). Before, a cold/stale template made the first tile
+/// fetch wait on a TileJSON round trip — and every worker
+/// raced to discover it at once. Now: memory, then disk
+/// (any age), then the dated fallback, returned IMMEDIATELY;
+/// discovery refreshes in the background at most daily and
+/// updates memory + disk for subsequent fetches.
 pub fn tile_template() -> String {
     static MEMO: OnceLock<Mutex<Option<(String, std::time::Instant)>>> = OnceLock::new();
+    static REFRESHING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     let memo = MEMO.get_or_init(|| Mutex::new(None));
     {
         let guard = memo.lock().unwrap();
@@ -656,33 +662,42 @@ pub fn tile_template() -> String {
             }
         }
     }
-    if let Some((template, age_secs)) = crate::cache::load_vector_template() {
-        if age_secs < 24 * 3600 {
-            *memo.lock().unwrap() = Some((template.clone(), std::time::Instant::now()));
-            return template;
-        }
-    }
-    let discovered = crate::tiles::tile_client()
-        .get(TILEJSON_URL)
-        .send()
-        .ok()
-        .and_then(|resp| resp.text().ok())
-        .and_then(|text| {
-            let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-            json.get("tiles")?.get(0)?.as_str().map(|s| s.to_string())
-        })
-        .filter(|t| t.contains("{z}") && t.contains("{x}") && t.contains("{y}"));
-    let template = match discovered {
-        Some(t) => {
-            crate::cache::save_vector_template(&t);
-            t
-        }
-        None => crate::cache::load_vector_template()
-            .map(|(t, _)| t)
-            .unwrap_or_else(|| FALLBACK_TEMPLATE.to_string()),
+    let (template, stale) = match crate::cache::load_vector_template() {
+        Some((template, age_secs)) => (template, age_secs >= 24 * 3600),
+        None => (FALLBACK_TEMPLATE.to_string(), true),
     };
     *memo.lock().unwrap() = Some((template.clone(), std::time::Instant::now()));
+    if stale
+        && !REFRESHING.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        std::thread::spawn(move || {
+            let discovered = crate::tiles::tile_client()
+                .get(TILEJSON_URL)
+                .send()
+                .ok()
+                .and_then(|resp| resp.text().ok())
+                .and_then(|text| {
+                    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+                    json.get("tiles")?.get(0)?.as_str().map(|s| s.to_string())
+                })
+                .filter(|t| t.contains("{z}") && t.contains("{x}") && t.contains("{y}"));
+            if let Some(t) = discovered {
+                crate::cache::save_vector_template(&t);
+                *memo.lock().unwrap() = Some((t, std::time::Instant::now()));
+            }
+            REFRESHING.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     template
+}
+
+/// Warm the tile template + HTTP client at startup so the
+/// first map fetch starts on a warm connection (v0.3.33).
+pub fn warm_tile_pipeline() {
+    std::thread::spawn(|| {
+        let _ = tile_template();
+        let _ = crate::tiles::tile_client();
+    });
 }
 
 pub fn vector_tile_url(template: &str, zoom: u8, x: u32, y: u32) -> String {
@@ -1124,18 +1139,28 @@ pub fn render_cell_cached(spec: &RenderSpec) -> Option<GradedTile> {
     Some(render_from_parsed(spec, &tile))
 }
 
+/// Canvas margin in render px (v0.3.32). The margin exists
+/// only so strokes/halos at the cell edge antialias exactly
+/// as the neighbour draws them; the cropped core pixels are
+/// identical for any margin past the widest stroke. Label
+/// JUDGEMENT (candidate set, collision, dedupe) still uses
+/// the full-cell expanded view below, so seam agreement is
+/// unchanged. v0.3.30 rendered a FULL-cell margin: a 1536px
+/// canvas for a 512px cell, 9x the pixels, ~233ms/cell
+/// measured on desktop release — the pan/zoom sluggishness
+/// Yaro reported on his phone. 48px covers every stroke and
+/// halo radius in the style with room to spare.
+pub const CANVAS_MARGIN_PX: f32 = 48.0;
+
 /// Render a cell from an already-parsed (merged) source tile.
-/// The canvas is the cell plus a FULL-cell margin on every
-/// side (v0.3.30, was half a cell), cropped at the end:
-/// geometry and labels near the edge are drawn from the same
-/// expanded view neighbouring cells use, so nothing clips or
-/// seams at cell boundaries. The margin must exceed the
-/// widest label's reach or a name centred near a seam is
-/// judged against different neighbours on each side.
+/// Geometry is culled to the canvas (cell + CANVAS_MARGIN_PX);
+/// labels are judged over the full-cell expanded view (see
+/// the seam-agreement note at the collision pass), then drawn
+/// clipped to the canvas and cropped to the cell.
 pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     let pal = palette(spec.theme);
     let render = spec.render_px.max(64) as f32;
-    let margin = render;
+    let margin = CANVAS_MARGIN_PX.min(render);
     let canvas = (render + 2.0 * margin) as u32;
     let k = spec.px_per_logical.max(0.5); // render px per logical px
     let zoom = spec.zoom;
@@ -1151,7 +1176,8 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     let proj = |ex: f32, ey: f32| -> (f32, f32) {
         ((ex - origin_x) * scale + margin, (ey - origin_y) * scale + margin)
     };
-    // Expanded view in extent coordinates (culling box).
+    // Expanded view in extent coordinates: the LABEL
+    // judgement box (full cell each side, v0.3.30 seam fix).
     let view = (
         origin_x - cell_extent,
         origin_y - cell_extent,
@@ -1160,6 +1186,20 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     );
     let in_view = |f: &Feature| {
         f.bbox.2 >= view.0 && f.bbox.0 <= view.2 && f.bbox.3 >= view.1 && f.bbox.1 <= view.3
+    };
+    // Geometry drawing box: canvas only (cell + margin).
+    // Drawing geometry a full cell beyond the crop was pure
+    // waste — those pixels were thrown away (v0.3.32).
+    let geo_pad = margin / scale;
+    let geo_view = (
+        origin_x - geo_pad,
+        origin_y - geo_pad,
+        origin_x + cell_extent + geo_pad,
+        origin_y + cell_extent + geo_pad,
+    );
+    let in_geo = |f: &Feature| {
+        f.bbox.2 >= geo_view.0 && f.bbox.0 <= geo_view.2
+            && f.bbox.3 >= geo_view.1 && f.bbox.1 <= geo_view.3
     };
 
     let mut pixmap = Pixmap::new(canvas, canvas).expect("canvas allocates");
@@ -1200,8 +1240,13 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
         }
     };
 
+    // NOTE: fills stay per-feature. Batching them into one
+    // EvenOdd path XOR-cancelled the overlapping duplicate
+    // polygons from merged neighbour tiles, painting stark
+    // bands along cell edges (Ramus 0.3.33 first build).
+    // Road strokes below batch safely (strokes don't XOR).
     let fill_layer = |pixmap: &mut Pixmap, layer: Layer, color_of: &dyn Fn(&Feature) -> Option<Rgb>| {
-        for f in tile.features.iter().filter(|f| f.layer == layer && in_view(f)) {
+        for f in tile.features.iter().filter(|f| f.layer == layer && in_geo(f)) {
             if let Some(rgb) = color_of(f) {
                 if let Some(path) = path_of(f, true) {
                     pixmap.fill_path(&path, &paint(rgb, 255), FillRule::EvenOdd, Transform::identity(), None);
@@ -1216,14 +1261,14 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     fill_layer(&mut pixmap, Layer::Park, &|_| Some(pal.park));
     // Water over land, with a bright coastline edge. Even-odd
     // fill keeps islands as holes.
-    fill_layer(&mut pixmap, Layer::Water, &|_| Some(pal.water));
-    for f in tile.features.iter().filter(|f| f.layer == Layer::Water && in_view(f)) {
+    for f in tile.features.iter().filter(|f| f.layer == Layer::Water && in_geo(f)) {
         if let Some(path) = path_of(f, true) {
+            pixmap.fill_path(&path, &paint(pal.water, 255), FillRule::EvenOdd, Transform::identity(), None);
             pixmap.stroke_path(&path, &paint(pal.water_edge, 160), &stroke(1.1 * k), Transform::identity(), None);
         }
     }
     // Waterways (canals/rivers as lines).
-    for f in tile.features.iter().filter(|f| f.layer == Layer::Waterway && in_view(f)) {
+    for f in tile.features.iter().filter(|f| f.layer == Layer::Waterway && in_geo(f)) {
         if let Some(path) = path_of(f, false) {
             pixmap.stroke_path(&path, &paint(pal.water, 255), &stroke(2.2 * k), Transform::identity(), None);
         }
@@ -1231,9 +1276,9 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     // Aeroway + buildings.
     fill_layer(&mut pixmap, Layer::Aeroway, &|_| Some(pal.road_path));
     if zoom >= 13 {
-        fill_layer(&mut pixmap, Layer::Building, &|_| Some(pal.building));
-        for f in tile.features.iter().filter(|f| f.layer == Layer::Building && in_view(f)) {
+        for f in tile.features.iter().filter(|f| f.layer == Layer::Building && in_geo(f)) {
             if let Some(path) = path_of(f, true) {
+                pixmap.fill_path(&path, &paint(pal.building, 255), FillRule::EvenOdd, Transform::identity(), None);
                 pixmap.stroke_path(&path, &paint(pal.building_edge, 200), &stroke(0.7 * k), Transform::identity(), None);
             }
         }
@@ -1241,7 +1286,7 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     // Boundaries (country/state lines, low zooms only).
     if zoom <= 12 {
         for f in tile.features.iter().filter(|f| {
-            f.layer == Layer::Boundary && in_view(f) && !f.maritime
+            f.layer == Layer::Boundary && in_geo(f) && !f.maritime
                 && f.admin_level.map(|l| l <= 4).unwrap_or(false)
         }) {
             if let Some(path) = path_of(f, false) {
@@ -1255,43 +1300,60 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     // Roads: glow (major classes) -> casing -> fill, minor
     // first so majors sit on top. Bridges naturally land over
     // water/buildings because roads draw last.
-    let mut roads: Vec<(&Feature, f32, Rgb)> = tile
+    // Each road path is built ONCE and stroked three times
+    // (glow/casing/fill). Rebuilding it per pass tripled the
+    // path cost of the densest layer (v0.3.32).
+    let mut roads: Vec<(&Feature, f32, Rgb, Path)> = tile
         .features
         .iter()
-        .filter(|f| f.layer == Layer::Transportation && in_view(f) && road_visible(&f.class, zoom))
-        .filter_map(|f| road_color(&pal, &f.class).map(|c| (f, road_width(&f.class, zoom), c)))
+        .filter(|f| f.layer == Layer::Transportation && in_geo(f) && road_visible(&f.class, zoom))
+        .filter_map(|f| {
+            let c = road_color(&pal, &f.class)?;
+            let path = path_of(f, false)?;
+            Some((f, road_width(&f.class, zoom), c, path))
+        })
         .collect();
     roads.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    for (f, w, color) in &roads {
-        if matches!(f.class.as_str(), "motorway" | "trunk" | "primary") {
-            if let Some(path) = path_of(f, false) {
-                pixmap.stroke_path(
-                    &path,
-                    &paint(*color, 70),
-                    &stroke((w + 3.4) * k),
-                    Transform::identity(),
-                    None,
-                );
+    // v0.3.33 batched road strokes: group by (width, colour,
+    // alpha) into combined paths per pass, width ascending
+    // so majors still sit on top. Thousands of individual
+    // stroke_path calls per cell became a handful.
+    let stroke_grouped = |pixmap: &mut Pixmap,
+                          groups: Vec<(f32, Rgb, u8, PathBuilder)>| {
+        for (w, color, alpha, b) in groups {
+            if let Some(path) = b.finish() {
+                pixmap.stroke_path(&path, &paint(color, alpha), &stroke(w), Transform::identity(), None);
             }
         }
-    }
-    for (f, w, _) in &roads {
-        if let Some(path) = path_of(f, false) {
-            pixmap.stroke_path(
-                &path,
-                &paint(pal.casing, 255),
-                &stroke((w + 1.3) * k),
-                Transform::identity(),
-                None,
-            );
+    };
+    let mut glow: Vec<(f32, Rgb, u8, PathBuilder)> = Vec::new();
+    let mut casing: Vec<(f32, Rgb, u8, PathBuilder)> = Vec::new();
+    let mut fill: Vec<(f32, Rgb, u8, PathBuilder)> = Vec::new();
+    let push_group = |groups: &mut Vec<(f32, Rgb, u8, PathBuilder)>,
+                          w: f32,
+                          color: Rgb,
+                          alpha: u8,
+                          path: &Path| {
+        match groups.iter_mut().find(|(gw, gc, ga, _)| *gw == w && *gc == color && *ga == alpha) {
+            Some((_, _, _, b)) => b.push_path(path),
+            None => {
+                let mut b = PathBuilder::new();
+                b.push_path(path);
+                groups.push((w, color, alpha, b));
+            }
         }
-    }
-    for (f, w, color) in &roads {
-        if let Some(path) = path_of(f, false) {
-            let alpha = if f.tunnel { 120 } else { 255 };
-            pixmap.stroke_path(&path, &paint(*color, alpha), &stroke(w * k), Transform::identity(), None);
+    };
+    for (f, w, color, path) in &roads {
+        if matches!(f.class.as_str(), "motorway" | "trunk" | "primary") {
+            push_group(&mut glow, (w + 3.4) * k, *color, 70, path);
         }
+        push_group(&mut casing, (w + 1.3) * k, pal.casing, 255, path);
+        let alpha = if f.tunnel { 120 } else { 255 };
+        push_group(&mut fill, w * k, *color, alpha, path);
     }
+    stroke_grouped(&mut pixmap, glow);
+    stroke_grouped(&mut pixmap, casing);
+    stroke_grouped(&mut pixmap, fill);
 
     // ------------------------------------------------ labels
     let mut labels: Vec<Label> = Vec::new();
@@ -1534,15 +1596,17 @@ pub fn render_from_parsed(spec: &RenderSpec, tile: &ParsedTile) -> GradedTile {
     let data = pixmap.data();
     let m = margin as usize;
     for row in 0..out as usize {
+        let src_row = ((row + m) * canvas as usize + m) * 4;
+        let dst_row = row * out as usize * 3;
         for col in 0..out as usize {
-            let src = ((row + m) * canvas as usize + (col + m)) * 4;
-            let dst = (row * out as usize + col) * 3;
+            let src = src_row + col * 4;
+            let dst = dst_row + col * 3;
             pixels[dst] = data[src];
             pixels[dst + 1] = data[src + 1];
             pixels[dst + 2] = data[src + 2];
         }
     }
-    GradedTile { width: out, height: out, pixels }
+    GradedTile { width: out, height: out, pixels: pixels.into() }
 }
 
 /// Blank cell in theme land colour with a faint grid — shown
@@ -1569,7 +1633,7 @@ pub fn blank_tile(theme: MapTheme) -> GradedTile {
             pixels[i..i + 3].copy_from_slice(&rgb);
         }
     }
-    GradedTile { width: size as u32, height: size as u32, pixels }
+    GradedTile { width: size as u32, height: size as u32, pixels: pixels.into() }
 }
 
 #[cfg(test)]
@@ -1748,6 +1812,42 @@ mod tests {
         let right_ink = ink(&right, 0..132);
         assert!(left_ink > 50, "left half of seam label missing: {left_ink} ink px");
         assert!(right_ink > 50, "right half of seam label missing: {right_ink} ink px");
+    }
+
+
+    #[test]
+    #[ignore]
+    fn bench_render_miami_cells() {
+        // v0.3.32 smoothness measurement: ms per rendered cell
+        // from the seeded real Miami pbf (see render_real test).
+        // Run: cargo test --release --lib bench_render -- --ignored --nocapture
+        let bytes = std::fs::read("/tmp/qdvec/14_4545_6976.pbf").expect("seeded pbf");
+        let tile = decode_tile(&bytes).expect("real tile decodes");
+        for render_px in [512u32, 384] {
+            let started = std::time::Instant::now();
+            let mut cells = 0;
+            for row in 0..5u32 {
+                for col in 0..3u32 {
+                    let spec = RenderSpec {
+                        theme: MapTheme::Night,
+                        zoom: 15,
+                        x: 9089 + col,
+                        y: 13950 + row,
+                        render_px,
+                        px_per_logical: render_px as f32 / 137.0,
+                    };
+                    let img = render_from_parsed(&spec, &tile);
+                    assert_eq!(img.pixels.len(), (render_px * render_px * 3) as usize);
+                    cells += 1;
+                }
+            }
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "BENCH render_px={render_px} cells={cells} total={ms:.1}ms per_cell={:.1}ms cells_per_sec={:.1}",
+                ms / cells as f64,
+                cells as f64 / (ms / 1000.0)
+            );
+        }
     }
 
     #[test]

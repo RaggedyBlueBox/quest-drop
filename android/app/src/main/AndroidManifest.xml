@@ -13,6 +13,8 @@
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+    <!-- v0.3.34 MapLibre Vulkan SDK: labels verifiable, upstream default -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:required="true" android:version="0x400003" />
 
     <supports-screens
         android:smallScreens="true"
@@ -61,5 +63,15 @@
                 <data android:scheme="https" android:host="questdrop.app" android:pathPrefix="/r" />
             </intent-filter>
         </activity>
+        <!-- MapLibre/AndroidX startup (proof-proven); profile
+             installer only, no EmojiCompat initializer. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="com.raggedybluebox.gtamissions.androidx-startup"
+            android:exported="false">
+            <meta-data
+                android:name="androidx.profileinstaller.ProfileInstallerInitializer"
+                android:value="androidx.startup" />
+        </provider>
     </application>
 </manifest>

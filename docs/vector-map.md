@@ -103,6 +103,46 @@ MapLibre remains the documented next step if label placement
 or camera smoothness on a real phone is not good enough —
 its spike evidence above is the starting point, not a redo.
 
+## v0.3.33 — real-phone smoothness verdict round
+
+Yaro's phone after 0.3.32: still super jittery, loading
+super slow, pinch randomly dropping pins, zoom must feel
+like smoothing in/out of a photo. Measured on desktop
+release with a real Miami z14 tile: ~89-93ms per rendered
+cell on this VM — a 40-cell grid is seconds of CPU on a
+phone, so cold load and zoom refine were render-bound, not
+network-bound. 0.3.33 attacks every layer: OS-level
+multi-touch hook in the vendored backend (second finger
+poisons all pin paths before Slint dispatch, 700ms
+suppression after staggered lift); rendered-cell disk
+cache (relaunch/revisit serves exact pixels, no re-render);
+batched renderer draw calls (fills/buildings/water/roads
+grouped into combined paths); opt-level 3 (was size-
+optimised "s"); HTTP/2 tile fetches; TileJSON discovery off
+the critical path; incremental tile-model row updates (was
+full VecModel replacement per pan commit); frame-budgeted
+cell application (max 6/frame) with layer B held until
+complete and swapped in one aligned frame, no crossfade
+ghosting; pan commit threshold 0.95 tile.
+
+Architecture judgement against the photo-zoom standard:
+the cell grid can scale as one layer under the fingers, but
+refine is still CPU rasterisation of ~40 cells, so it will
+never be a true continuous GPU camera. The MapLibre
+compositing proof ran on device in parallel and the verdict
+is GO: MapLibre MapView under a real translucent Slint
+surface on Ramus, Vice City night style, Slint pill/sheet
+above, tap-to-pin, pan, scripted continuous fractional
+zoom median 16ms frames p95 33ms (OpenGL, emulator), no
+tile holes. Remaining unproven piece: pinch forwarding
+through the vendored backend fork (Ramus is single-finger;
+design contained). Vulkan variant recommended (OpenGL
+labels broken on emulator, maplibre-native#3648). Size:
+both-ABI ~49MB, arm64-only release ~35MB. Estimated 3
+builds to integrate. Embedding MapLibre is the end-state
+route for photo-smooth zoom; this renderer is the fallback
+until then. Full proof report in the spike workspace.
+
 ## Honest limits
 
 - OpenFreeMap vector tiles stop at zoom 14. Above that we
@@ -125,3 +165,30 @@ its spike evidence above is the starting point, not a redo.
 Unofficial fan-made app. Not affiliated with, endorsed by, or
 sponsored by Rockstar Games or Take-Two Interactive. Map data:
 OpenFreeMap © OpenMapTiles, data © OpenStreetMap contributors.
+
+## v0.3.34 — MapLibre arc integrated (Dec 13, 2026)
+
+Yaro approved: "Yes, MapLibre arc, whatever it takes."
+Android ships MapLibre Native Vulkan 13.8.0 MapView under
+the translucent Slint NativeActivity surface (proof GO:
+median 16ms continuous-zoom frames on Ramus). Bundled
+vice-night.json / vice-day.json (original recolor of the
+OpenFreeMap liberty structure, same source/glyphs/sprite,
+attribution pill in Slint always visible). Rust/Slint owns
+UI, sessions, live links, search, sheet, and gesture
+classification: one touch, one tap = pin; the vendored
+backend multi-touch hook poisons pin paths on second
+finger before dispatch. Single-pointer gestures forward
+as synthesized MotionEvents (native pan/fling/double-tap);
+pinch (Slint scale + centre) and one-finger double-tap-
+drag drive MapLibre zoomBy continuously, anchored.
+Pins are GeoJSON circle+label layers (type colours,
+numbered, done dimmed, draft pink). Camera polls back
+into Rust state for search/share/last-view. Ambient cache
+50MB cap, viewed tiles only. CPU cell renderer remains
+desktop/fallback; refresh_tiles is a no-op on Android.
+APK both-ABI ~32.5MB deflated, dex ~7.9MB.
+Next step if pinch feel demands native detectors: raw
+multi-pointer forwarding in the vendored backend
+(change 5, designed + compile-verified in the spike
+workspace PLAN.md) with band/exclusion claim geometry.

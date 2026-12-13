@@ -78,6 +78,45 @@ pub(crate) fn back_fallback_handled() -> bool {
     false
 }
 
+// Quest Drop v0.3.33: multi-touch hook.
+//
+// Slint's TouchArea is a single-pointer abstraction and the
+// ScaleRotateGestureHandler only reports `started` once the
+// pinch recogniser crosses its movement threshold. A pinch
+// whose fingers land staggered, move little, and lift one at
+// a time can therefore reach the app as an ordinary tap
+// release BEFORE any pinch event fires — on a real phone
+// that dropped a map pin while two-finger zooming. The app
+// registers this hook to learn about the SECOND finger at
+// the OS level, before Slint dispatch, so it can poison its
+// tap classifier and cancel any tentative pin the moment a
+// second pointer exists. Action codes: 0 = Down (first
+// finger), 1 = PointerDown (additional finger), 2 =
+// PointerUp (one of several lifts), 3 = Up (last finger),
+// 4 = Cancel. The second argument is the pointer count in
+// the MotionEvent (for PointerUp it still includes the
+// lifting pointer).
+pub static MULTITOUCH_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<Box<dyn Fn(u8, usize) + Send + Sync>>>,
+> = std::sync::OnceLock::new();
+
+/// Register the multi-touch hook. Called once by the app.
+pub fn set_multitouch_hook(f: Box<dyn Fn(u8, usize) + Send + Sync>) {
+    let slot = MULTITOUCH_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap() = Some(f);
+}
+
+/// Notify the registered hook, if any. Called by the backend
+/// BEFORE dispatching the touch to Slint, so the app's state
+/// is already poisoned when any release is judged.
+pub(crate) fn multitouch_notify(action: u8, pointers: usize) {
+    if let Some(slot) = MULTITOUCH_HOOK.get() {
+        if let Some(f) = slot.lock().unwrap().as_ref() {
+            f(action, pointers);
+        }
+    }
+}
+
 pub struct AndroidPlatform {
     app: AndroidApp,
     window: Rc<AndroidWindowAdapter>,
