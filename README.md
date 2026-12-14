@@ -1,18 +1,62 @@
-# Quest Drop — Rust Android App
+# 💌 Quest Drop
+
+**Send small quests to your partner, pinned on a map.** ✨
+
+Tap a spot on the map 📍, write a small mission — bring flowers 🌸,
+grab coffee ☕, pick her up 🚗, plan a date night 🌙 — choose a
+reward in hearts ❤️, and send one private link. Your partner opens
+the link, sees the quest and the pin, and can add quests of their
+own. That's it. No account, no sign-up, no feed, no ads.
+
+## 🎮 How it works
+
+1. 📍 **Tap the map** — the pin drops exactly where your finger
+   lands. Drag to move around, pinch or double-tap to zoom.
+2. ✍️ **Write the quest** — a title, a few details, a type
+   (errands, fitness, driving, shopping, food, dates, gifts, home)
+   and a reward of 1, 2, or 3 hearts.
+3. 🔗 **Share the link** — send it however you like. Anyone with
+   the full link can open the room, and only them: the link is
+   end-to-end encrypted 🔐, so the server only ever stores
+   scrambled text it cannot read.
+4. 🗂️ **Come back any time** — every session is saved in
+   `HISTORY` in the three-dots menu, like your chat list. Resume
+   one, start a new one, or delete one (its link expires).
+
+## 🌆 The map
+
+A city map in two styles: **day** ☀️ and **night** 🌃. The app
+remembers your choice. Street names stay readable while you zoom. Map data: OpenFreeMap © OpenMapTiles,
+data © OpenStreetMap contributors.
+
+## 📱 Get it
+
+Download the newest APK from
+[Releases](https://github.com/RaggedyBlueBox/quest-drop/releases)
+and open it on your Android phone (Android 8 / API 26 or newer).
+Android may ask you to allow installing from your browser — that's
+normal for apps shared outside the Play Store. These builds are
+debug-signed pre-releases.
+
+## 💡 Good to know
+
+- 🔐 **Private by design** — no account, no tracking, no public
+  listing of quests. A room exists only inside its link.
+- 📍 **Pins stay put** — every quest pin stays on the map, and
+  only a clean tap drops one. Dragging, pinching, and zooming
+  never drop or move a pin by accident.
+- 🧹 **Clean ending** — delete the last pin and the whole room
+  and its link are gone, ready for a brand-new one.
+
+---
 
 Copyright (c) 2026 RaggedyBlueBox
 Licensed under the MIT License. See [LICENSE](LICENSE).
 
-A clean-room Rust Android app that turns everyday errands into
-game-style missions — create a mission, drop a pin on the map, pick
-a reward in hearts, share it with your partner, and track it to
-completion.
-
 This is an unofficial, fan-made app. It is not affiliated with,
 endorsed by, or sponsored by Rockstar Games or Take-Two Interactive.
 It contains no Rockstar / GTA game assets, logos, or artwork. All
-code, icons (single unicode glyphs drawn in code), and artwork in
-this repo are original.
+code, icons, and artwork in this repo are original.
 
 ## Author
 
@@ -52,7 +96,8 @@ original code, CSS, images, or assets were fetched or copied.
   creator screen, edge-to-edge to the top. **Tap anywhere on it to
   drop a manual pin** at that exact spot, drag to pan, pinch or
   double-tap to zoom (no zoom buttons — the top bar is gone in
-  v0.3.8), then `DROP PIN HERE` at the centre. The pin
+  v0.3.8; the centre `DROP PIN HERE` button is gone in v0.3.37 —
+  the tap itself is the pin). The pin
   reverse-geocodes to a place label (e.g. "1491 Lincoln Terrace").
   Default view is the Miami Beach / Venetian Islands area.
   Attribution: OpenFreeMap © OpenMapTiles, data © OpenStreetMap
@@ -185,8 +230,49 @@ docs/dioxus-legacy/  Archived Dioxus UI (NOT in the build)
 ```
 
 Package id: `com.raggedybluebox.gtamissions`
-App name: `Quest Drop` · Version: `0.3.36`
+App name: `Quest Drop` · Version: `0.3.37`
 Min SDK 26 · Target SDK 35
+
+## v0.3.37 — tap is the pin + seamless dots (Dec 14, 2026)
+
+Yaro: remove the DROP PIN HERE button dropping a pin in
+the middle — just tap where you want the pin, and it
+should land right there, dynamic and responsive. The
+centre button, its callback, and its Rust handler are
+deleted; the space it covered is tappable map again.
+A pin now drops at the PRESS point of a clean tap, not
+the release point, so finger drift inside the 10px tap
+threshold cannot shift it (audit: map rectangle and
+MapLibre view are both full-screen, unprojection is
+fraction x view size, GeoJSON pins are circle layers
+centred on the coordinate at 7-decimal precision — no
+offset anywhere in the chain). The pin still shows the
+instant the finger lifts; only the toast/label wait out
+the double-tap window, trimmed 520ms to 510ms (500ms
+window + 10ms). One touch, one tap is unchanged: drag,
+pinch, double-tap, zoom-drag, and sheet/search/menu
+taps never drop a pin. The three dots lose their
+boundaries: no divider, no inset circle, no border, no
+shading — just the dots on the search pill's own
+material, flowing together with the pill in day and
+night, same invisible 52px touch target, search text
+still stops clear of them, pressed feedback is the dots
+turning pink. Verified: cargo tests 122 passed (2 ignored),
+GestureStream JVM sequence tests 42 checks, APK
+33,138,490 bytes, versionCode 45, sha256
+9c01002dee03e575c2b41e24e5c88f575bae74b2997d757b4224badb53c3be31.
+Ramus (720x1616): launch straight to night map, no
+centre button, seamless dots; tap at (0.30, 0.45)
+dropped the pin centred on that exact spot with a
+reverse-geocoded label; drag panned with the pin glued
+to its street; dots opened the menu (v0.3.37); MAP
+toggle switched night to day with the dots still
+seamless; search typed with suggestions and text clear
+of the dots; HISTORY clean; day theme persisted across
+relaunch; zero FATAL in logcat. Ramus cannot pinch,
+and live-link/popup flows were not re-driven this
+round (unchanged paths, unit-tested) — pinch feel and
+partner live sync still need Yaro's phone.
 
 ## v0.3.36 — gesture fixes + session trash (Dec 13, 2026)
 

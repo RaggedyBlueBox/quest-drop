@@ -2112,7 +2112,8 @@ fn restore_tentative_pin(st: &mut SharedState) -> Option<String> {
 /// here, so a gesture that cancels the commit leaves no
 /// "Pin dropped." toast and no stray label either. The pin
 /// itself was visible from the tap, so single-tap feedback
-/// is still instant; only the announcement waits 520ms.
+/// is still instant; only the announcement waits 510ms
+/// (the 500ms double-tap window + 10ms).
 fn commit_pending_pin(
     weak: Weak<AppWindow>,
     state: Arc<Mutex<SharedState>>,
@@ -3627,50 +3628,9 @@ pub fn run_ui() {
         });
     }
 
-    // --- drop pin at centre ---
-    {
-        let w = weak.clone();
-        let s = state.clone();
-        ui.on_drop_pin(move || {
-            if let Some(ui) = w.upgrade() {
-                let (lat, lon) = {
-                    let mut st = s.lock().unwrap();
-                    st.pin = Some((st.centre_lat, st.centre_lon));
-                    (st.centre_lat, st.centre_lon)
-                };
-                set_pin_ui(&ui, &s.lock().unwrap());
-                ui.set_share_error("".into());
-                ui.set_share_missing("".into());
-                // v0.3.7: a new pin starts the next quest —
-                // the post-share success line goes back to
-                // the hint.
-                ui.set_share_just_succeeded(false);
-                ui.set_toast("Pin dropped.".into());
-                let gen = {
-                    let mut st = s.lock().unwrap();
-                    st.pin_label_gen += 1;
-                    st.pin_label_gen
-                };
-                let w2 = w.clone();
-                let s2 = s.clone();
-                std::thread::spawn(move || {
-                    let label = reverse_geocode_cached(lat, lon);
-                    // Bug sweep: if reverse-geocoding fails, the
-                    // pin still counts and the label falls back
-                    // to coordinates instead of staying blank.
-                    let label = label.unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if s2.lock().unwrap().pin_label_gen != gen {
-                            return;
-                        }
-                        if let Some(ui) = w2.upgrade() {
-                            ui.set_location_label(label.into());
-                        }
-                    });
-                });
-            }
-        });
-    }
+    // v0.3.37: no drop-pin-at-centre handler — the centre
+    // button is gone; only a clean tap on the map drops a
+    // pin, exactly where the finger landed (below).
 
     // --- drop pin ANYWHERE on the map (v0.2.2, tap-anywhere) ---
     // fx/fy are fractions of the map rectangle (0.0..1.0); the tap
@@ -3680,9 +3640,25 @@ pub fn run_ui() {
         let w = weak.clone();
         let s = state.clone();
         ui.on_drop_pin_at(move |fx, fy, px, py| {
+            // v0.3.37: fx/fy are the PRESS point — the exact
+            // spot the finger landed, so release drift inside
+            // the 10px tap threshold cannot shift the pin.
+            // px/py stay the release point for the gesture
+            // classifier and for the forwarded MapLibre UP,
+            // so the native stream still sees the real lift.
             #[cfg(debug_assertions)]
             eprintln!("[hit] drop-pin-at fx={fx:.3} fy={fy:.3}");
-            forward_single_touch(&s, 1, fx, fy);
+            match w.upgrade() {
+                Some(ui) => {
+                    let (win_w, win_h) = logical_window_size(&ui);
+                    if win_w > 0.0 && win_h > 0.0 {
+                        forward_single_touch(&s, 1, px / win_w, py / win_h);
+                    } else {
+                        forward_single_touch(&s, 1, fx, fy);
+                    }
+                }
+                None => forward_single_touch(&s, 1, fx, fy),
+            }
             // v0.3.32: an ARMED press (second press inside the
             // double-tap window, near the tentative pin) is a
             // zoom gesture on release — whatever its duration
@@ -3807,7 +3783,7 @@ pub fn run_ui() {
                 let w2 = w.clone();
                 let s2 = s.clone();
                 slint::Timer::single_shot(
-                    std::time::Duration::from_millis(520),
+                    std::time::Duration::from_millis(510),
                     move || commit_pending_pin(w2, s2, gen, lat, lon),
                 );
             }

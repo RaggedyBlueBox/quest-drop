@@ -955,7 +955,7 @@ export component AppWindow inherits Window {
     // re-expanding always started at the top.
     changed sheet-expanded => { if (!root.sheet-expanded) { root.sheet-content-y = 0px; } }
     out property <bool> wide: self.width >= 840px;
-    in property <string> app-version: "0.3.36";
+    in property <string> app-version: "0.3.37";
     // v0.3.28 sessions history (screen 3).
     in-out property <[SessionItem]> sessions: [];
 
@@ -1375,8 +1375,10 @@ export component AppWindow inherits Window {
     // can run. Grep logcat for "[focus] search".
     callback search-focus-changed(bool);
     callback pick-suggestion(int);
-    callback drop-pin();
-    // v0.3.27: fractions + release px (gesture classifier).
+    // v0.3.37: no centre drop-pin callback/button — a pin
+    // drops only where a clean tap lands on the map.
+    // Fractions are the PRESS point (exact tap spot);
+    // px/py are the release point (gesture classifier).
     callback drop-pin-at(float, float, float, float);
     // v0.3.15 [hit] log: fires on every map-touch pointer-down,
     // with the tap as a fraction of the map rectangle. It is the
@@ -1950,8 +1952,8 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    // The pin, drawn where the user tapped (or at
-                    // the centre for DROP PIN HERE). It moves when
+                    // The pin, drawn exactly where the user
+                    // tapped. It moves when
                     // the map pans or zooms — its position comes
                     // from Rust (pin-x / pin-y fractions).
                     // v0.3.6: the pin scales WITH the map during
@@ -2072,14 +2074,14 @@ export component AppWindow inherits Window {
                                     // double-tap zoom, whatever its
                                     // duration/small travel. Rust
                                     // restores the tentative pin.
-                                    root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                    root.drop-pin-at(root.map-press-x / map-rect.width, root.map-press-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
                                 } else if (root.map-press-active && !root.map-gesture-invalid && !root.pinch-active) {
                                     if (!root.map-dragging
                                         && map-touch.mouse-x - root.map-press-x <= 10px
                                         && root.map-press-x - map-touch.mouse-x <= 10px
                                         && map-touch.mouse-y - root.map-press-y <= 10px
                                         && root.map-press-y - map-touch.mouse-y <= 10px) {
-                                        root.drop-pin-at(map-touch.mouse-x / map-rect.width, map-touch.mouse-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
+                                        root.drop-pin-at(root.map-press-x / map-rect.width, root.map-press-y / map-rect.height, map-touch.mouse-x / 1px, map-touch.mouse-y / 1px);
                                     } else if (root.map-dragging) {
                                         root.pan-map-by(root.map-pan-offset-x / map-rect.width, root.map-pan-offset-y / map-rect.height);
                                         root.map-pan-offset-x = 0px;
@@ -2147,26 +2149,11 @@ export component AppWindow inherits Window {
                     }
                     }
                             }
-            // DROP PIN HERE: a floating pink pill just above the sheet
-            // (phone, collapsed: the collapsed sheet is 156px tall,
-            // so the 52px pill sits at 156 + 12 gap above the bottom)
-            // or above the bottom of the map area (wide side panel).
-            // Hidden while the phone sheet is expanded, because the
-            // sheet covers that spot. v0.3.0 fix: the first version
-            // put it at parent.height - 76px, which is INSIDE the
-            // collapsed sheet's area, so the sheet painted over it.
-            QButton {
-                x: root.wide ? (parent.width - 440px) / 2 - 90px : parent.width / 2 - 90px;
-                // v0.3.1: the collapsed sheet is 156px tall now
-                // (132px + 24px nav-bar safe area), so the pill
-                // sits 156 + 12 gap above the bottom.
-                y: root.wide ? parent.height - 76px : parent.height - 220px;
-                width: 180px;
-                label: "DROP PIN HERE";
-                primary: true;
-                visible: root.wide || !root.sheet-expanded;
-                clicked => { root.drop-pin(); }
-            }
+            // v0.3.37: no DROP PIN HERE centre button. The
+            // map itself is the button — a clean tap drops
+            // the pin exactly where the finger landed, and
+            // the space the pill used to cover is tappable
+            // map again.
             // ---- bottom sheet (phones) / side panel (wide) ----
             sheet := Rectangle {
                 x: root.wide ? (root.sheet-expanded ? parent.width - 440px : parent.width - 64px) : 0px;
@@ -2565,7 +2552,7 @@ export component AppWindow inherits Window {
                     // the first scroll item now.
 
                     Text {
-                        text: "Map data: OpenFreeMap (c) OpenMapTiles, data (c) OpenStreetMap contributors. Tap anywhere on the map to drop a pin, or use DROP PIN HERE. Drag to move, pinch or double-tap to zoom.";
+                        text: "Map data: OpenFreeMap (c) OpenMapTiles, data (c) OpenStreetMap contributors. Tap anywhere on the map to drop a pin right there. Drag to move, pinch or double-tap to zoom.";
                         color: Theme.muted;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -3281,53 +3268,36 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            // ---- v0.3.31 three-dots engraved into the pill ----
-            // Yaro: "I don't like that the three dots are
-            // separate from the rounded search pill. I feel
-            // like they should be like engraved into the
-            // search pill itself." So there is ONE rounded
-            // pill: search field on the left, and at its
-            // right end a 44px inset circle in a slightly
-            // deeper shade of the pill's own material, split
-            // from the field by a hairline divider — carved
-            // into the same surface, not a second button
-            // floating beside it. The 52px touch target sits
-            // inside the pill bounds (44px circle + 4px
-            // breathing room each side) and covers only the
+            // ---- v0.3.37 three dots, seamless in the pill ----
+            // Yaro: the dots are liked, but no boundaries —
+            // they should flow fluently together with the
+            // search pill, no circle or divider around or
+            // next to them. So: no divider, no inset circle,
+            // no border, no shading — just the three dots
+            // drawn on the pill's own material (transparent
+            // container over Theme.field), in both day and
+            // night map themes. The invisible 52px touch
+            // target is unchanged and covers only the
             // Field's reserved trailing-inset, so search
-            // taps/typing/focus are untouched. Dots are drawn
-            // shapes, not a glyph (no tofu risk). Declared
-            // after the pill and dropdown so it paints above
-            // the map and sheet; menu drops from the pill's
-            // right edge, same as before.
+            // text never runs under the dots and search
+            // taps/typing/focus are untouched. Pressed
+            // feedback is the dots themselves turning pink,
+            // not a filled shape behind them.
             Rectangle {
-                // hairline divider between field and button
-                x: root.wide ? parent.width - 440px - 68px : parent.width - 68px;
-                y: root.pill-y + 10px;
-                width: 1px;
-                height: 32px;
-                background: Theme.border;
-            }
-            Rectangle {
-                x: root.wide ? parent.width - 440px - 64px : parent.width - 64px;
-                y: root.pill-y + 4px;
-                width: 44px;
-                height: 44px;
-                border-radius: 22px;
-                background: dots-touch.pressed ? Theme.pink-deep : #11182b;
-                border-width: 1px;
-                border-color: Theme.border;
+                x: root.wide ? parent.width - 508px : parent.width - 68px;
+                y: root.pill-y;
+                width: 52px;
+                height: 52px;
+                background: transparent;
                 for i in 3: Rectangle {
                     x: parent.width / 2 - 2.5px;
-                    y: 11px + i * 8.5px;
+                    y: 15px + i * 8.5px;
                     width: 5px;
                     height: 5px;
                     border-radius: 2.5px;
-                    background: Theme.text;
+                    background: dots-touch.pressed ? Theme.pink-soft : Theme.text;
                 }
                 dots-touch := TouchArea {
-                    x: -4px;
-                    y: -4px;
                     width: 52px;
                     height: 52px;
                     clicked => { root.menu-open = !root.menu-open; }
